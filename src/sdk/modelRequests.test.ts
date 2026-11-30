@@ -357,6 +357,30 @@ describe("RequestHandle.estimate", () => {
     }
   });
 
+  it("accepts cents that restate their dollar figure up to its last written decimal", async () => {
+    // The cents are unrounded, the dollars written to fixed decimals — and a
+    // sub-cent charge rounded up rather than shown as "0".
+    for (const [dollars, cents] of [
+      ["0.07", 7],
+      ["0.12345678", 12.3456784],
+      ["0.00000001", 0.0000004],
+      ["0.070000000000000000", 7],
+    ] as const) {
+      const handle = await submitWith({
+        ...BASE,
+        source: "estimated",
+        min_amount: dollars,
+        max_amount: dollars,
+        min_amount_cents: cents,
+        max_amount_cents: cents,
+      });
+      expect(handle.estimate, `${dollars} = ${cents}¢`).toMatchObject({
+        minAmountCents: cents,
+        maxAmountCents: cents,
+      });
+    }
+  });
+
   it("reads a free quote as free, not unknown", async () => {
     const handle = await submitWith({ ...BASE, source: "free", amount: "0", amount_cents: 0 });
     expect(handle.estimate).toMatchObject({
@@ -445,6 +469,8 @@ describe("RequestHandle.estimate", () => {
       { ...BASE, source: "estimated", min_amount: "0.08", max_amount: "0.02" },
       { ...BASE, source: "estimated", min_amount: "10", max_amount: "9.99999999" },
       { ...BASE, source: "estimated", min_amount: "0.100000001", max_amount: "0.1" },
+      // Reversed past a `number`'s precision: both read as the same double.
+      { ...BASE, source: "estimated", min_amount: "0.10000000000000000001", max_amount: "0.1" },
       // Dollar bounds in order, but the cents bounds reversed.
       {
         ...BASE,
@@ -454,6 +480,34 @@ describe("RequestHandle.estimate", () => {
         min_amount_cents: 5,
         max_amount_cents: 1,
       },
+      // Cents that do not restate the dollar figure beside them.
+      {
+        ...BASE,
+        source: "estimated",
+        min_amount: "0.01",
+        max_amount: "0.05",
+        min_amount_cents: 100,
+        max_amount_cents: 500,
+      },
+      {
+        ...BASE,
+        source: "estimated",
+        min_amount: "0.01",
+        max_amount: "0.05",
+        max_amount_cents: 6.1,
+      },
+      { ...BASE, source: "exact", amount: "0.04", amount_cents: 400 },
+      // A negative cents or credits figure.
+      {
+        ...BASE,
+        source: "estimated",
+        min_amount: "0.01",
+        max_amount: "0.05",
+        min_amount_cents: -500,
+        max_amount_cents: -1,
+      },
+      { ...BASE, source: "unknown", reason: "byok", amount_cents: -4 },
+      { ...BASE, source: "exact", amount: "0.04", amount_cents: 4, credits: -8.44 },
       // A `free` quote without its "0", or carrying a charge.
       { ...BASE, source: "free" },
       { ...BASE, source: "free", amount: "0.04" },

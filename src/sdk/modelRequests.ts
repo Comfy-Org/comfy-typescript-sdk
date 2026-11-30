@@ -523,6 +523,20 @@ function compareDollars(a: string, b: string): number {
   return aPadded === bPadded ? 0 : aPadded < bPadded ? -1 : 1;
 }
 
+/**
+ * Whether a cents figure restates a {@link DOLLARS} figure. The cents are
+ * unrounded while the dollar string is written to a fixed number of decimals,
+ * so they may differ by up to one unit at its last written decimal — a
+ * sub-cent charge is rounded up rather than rendered as "0" — plus a
+ * `number`'s own rounding. Anything further apart is two different figures.
+ */
+function centsRestate(dollars: string, cents: number): boolean {
+  const decimals = dollars.split(".")[1]?.length ?? 0;
+  const expected = Number(dollars) * 100;
+  const slack = 100 * 10 ** -decimals + Math.abs(expected) * Number.EPSILON * 4;
+  return Math.abs(cents - expected) <= slack;
+}
+
 function invalidResponse(
   message: string,
   requestId: string | null,
@@ -635,11 +649,12 @@ function requestIdOf(body: unknown, response: QueueResponse): string {
  * queued (and possibly billed) request into a failed call that lost its
  * handle. Any malformed shape — not an object, a required field missing or
  * not a non-empty string, an optional field present with the wrong type, a
- * dollar figure that is not a decimal numeral, an `exact` quote with no
- * `amount`, an `estimated` one missing a bound or whose lower bound is above
- * its upper one — reads as `null`, "no quote
- * available", rather than as a partial quote whose missing figure a caller
- * could mistake for zero.
+ * dollar figure that is not a decimal numeral, a negative cents or credits
+ * figure, a cents figure that does not restate the dollar figure beside it,
+ * an `exact` quote with no `amount`, an `estimated` one missing a bound or
+ * whose lower bound (in dollars or in cents) is above its upper one — reads
+ * as `null`, "no quote available", rather than as a partial quote whose
+ * missing figure a caller could mistake for zero.
  */
 export function costEstimateOf(value: unknown): CostEstimate | null {
   if (!isRecord(value)) return null;
@@ -665,10 +680,12 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
   // the whole object malformed.
   const optionalText = (field: unknown): string | null | undefined =>
     field === undefined || field === null ? null : typeof field === "string" ? field : undefined;
+  // A cost is never negative: `DOLLARS` refuses a sign, so the cents and
+  // credits figures restating it must not carry one either.
   const optionalNumber = (field: unknown): number | null | undefined =>
     field === undefined || field === null
       ? null
-      : typeof field === "number" && Number.isFinite(field)
+      : typeof field === "number" && Number.isFinite(field) && field >= 0
         ? field
         : undefined;
   // The contract's dollar string: a plain decimal, no sign and no exponent. An
@@ -695,6 +712,16 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
     minAmountCents === undefined ||
     maxAmountCents === undefined ||
     credits === undefined
+  ) {
+    return null;
+  }
+  // Each cents figure is its dollar figure again, for arithmetic. Ordering
+  // the two pairs separately is not enough: a quote whose cents describe a
+  // different figure from its dollars would hand a budget check the wrong one.
+  if (
+    (amount !== null && amountCents !== null && !centsRestate(amount, amountCents)) ||
+    (minAmount !== null && minAmountCents !== null && !centsRestate(minAmount, minAmountCents)) ||
+    (maxAmount !== null && maxAmountCents !== null && !centsRestate(maxAmount, maxAmountCents))
   ) {
     return null;
   }
