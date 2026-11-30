@@ -341,6 +341,7 @@ describe("RequestHandle.estimate", () => {
       ["9.99999999", "10"],
       ["010", "10.5"],
       ["0.1", "0.100000001"],
+      [`0.${"0".repeat(100_000)}1`, "0.1"],
     ]) {
       const handle = await submitWith({
         ...BASE,
@@ -444,6 +445,15 @@ describe("RequestHandle.estimate", () => {
       { ...BASE, source: "estimated", min_amount: "0.08", max_amount: "0.02" },
       { ...BASE, source: "estimated", min_amount: "10", max_amount: "9.99999999" },
       { ...BASE, source: "estimated", min_amount: "0.100000001", max_amount: "0.1" },
+      // Dollar bounds in order, but the cents bounds reversed.
+      {
+        ...BASE,
+        source: "estimated",
+        min_amount: "0.01",
+        max_amount: "0.05",
+        min_amount_cents: 5,
+        max_amount_cents: 1,
+      },
       // A `free` quote without its "0", or carrying a charge.
       { ...BASE, source: "free" },
       { ...BASE, source: "free", amount: "0.04" },

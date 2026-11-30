@@ -507,7 +507,11 @@ const DOLLARS = /^\d+(?:\.\d+)?$/;
 function compareDollars(a: string, b: string): number {
   const split = (figure: string): [string, string] => {
     const [whole = "", fraction = ""] = figure.split(".");
-    return [whole.replace(/^0+/, ""), fraction.replace(/0+$/, "")];
+    // An index scan, not `/0+$/`: an unanchored trailing strip backtracks
+    // quadratically on a long run of zeros, and the figure is server-sent.
+    let end = fraction.length;
+    while (end > 0 && fraction[end - 1] === "0") end--;
+    return [whole.replace(/^0+/, ""), fraction.slice(0, end)];
   };
   const [aWhole, aFraction] = split(a);
   const [bWhole, bFraction] = split(b);
@@ -715,12 +719,12 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
   }
   if (isEstimated && (minAmount === null || maxAmount === null)) return null;
   // A reversed range is a quote nobody can act on: neither bound can be
-  // trusted as the floor or the ceiling.
+  // trusted as the floor or the ceiling. The cents bounds are checked too,
+  // since they are the pair a caller does arithmetic on.
   if (
     isEstimated &&
-    minAmount !== null &&
-    maxAmount !== null &&
-    compareDollars(minAmount, maxAmount) > 0
+    ((minAmount !== null && maxAmount !== null && compareDollars(minAmount, maxAmount) > 0) ||
+      (minAmountCents !== null && maxAmountCents !== null && minAmountCents > maxAmountCents))
   ) {
     return null;
   }
