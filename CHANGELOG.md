@@ -17,6 +17,15 @@ Fixed / Security. Internal-only changes (refactors, tests, CI) do not need an
 entry. See CONTRIBUTING.md.
 -->
 
+### Fixed
+
+- **An `estimated` quote whose lower bound is above its upper bound now reads
+  as no quote.** `handle.estimate` is `null` for it, as it already is for a
+  range missing a bound, instead of handing back a reversed range nobody can
+  act on. The bounds are compared as exact decimals, so two figures that
+  differ only past a `number`'s precision are still ordered correctly. This
+  matches the Python SDK.
+
 ## [0.6.0] - 2026-11-25
 
 ### Added

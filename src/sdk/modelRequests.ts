@@ -499,6 +499,26 @@ function text(value: unknown): string | null {
 /** A Router dollar figure: `"0.04"`, `"12"` — digits, an optional fraction, nothing else. */
 const DOLLARS = /^\d+(?:\.\d+)?$/;
 
+/**
+ * Compare two {@link DOLLARS} figures exactly: negative, zero or positive as
+ * `a` is below, equal to or above `b`. On the digits, not through `Number`,
+ * which would round two figures that differ past its precision into equal.
+ */
+function compareDollars(a: string, b: string): number {
+  const split = (figure: string): [string, string] => {
+    const [whole = "", fraction = ""] = figure.split(".");
+    return [whole.replace(/^0+/, ""), fraction.replace(/0+$/, "")];
+  };
+  const [aWhole, aFraction] = split(a);
+  const [bWhole, bFraction] = split(b);
+  if (aWhole.length !== bWhole.length) return aWhole.length - bWhole.length;
+  if (aWhole !== bWhole) return aWhole < bWhole ? -1 : 1;
+  const width = Math.max(aFraction.length, bFraction.length);
+  const aPadded = aFraction.padEnd(width, "0");
+  const bPadded = bFraction.padEnd(width, "0");
+  return aPadded === bPadded ? 0 : aPadded < bPadded ? -1 : 1;
+}
+
 function invalidResponse(
   message: string,
   requestId: string | null,
@@ -612,7 +632,8 @@ function requestIdOf(body: unknown, response: QueueResponse): string {
  * handle. Any malformed shape — not an object, a required field missing or
  * not a non-empty string, an optional field present with the wrong type, a
  * dollar figure that is not a decimal numeral, an `exact` quote with no
- * `amount` or an `estimated` one missing a bound — reads as `null`, "no quote
+ * `amount`, an `estimated` one missing a bound or whose lower bound is above
+ * its upper one — reads as `null`, "no quote
  * available", rather than as a partial quote whose missing figure a caller
  * could mistake for zero.
  */
@@ -693,6 +714,16 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
     return null;
   }
   if (isEstimated && (minAmount === null || maxAmount === null)) return null;
+  // A reversed range is a quote nobody can act on: neither bound can be
+  // trusted as the floor or the ceiling.
+  if (
+    isEstimated &&
+    minAmount !== null &&
+    maxAmount !== null &&
+    compareDollars(minAmount, maxAmount) > 0
+  ) {
+    return null;
+  }
   return Object.freeze({
     source,
     isExact,

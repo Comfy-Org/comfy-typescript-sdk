@@ -332,6 +332,30 @@ describe("RequestHandle.estimate", () => {
     });
   });
 
+  it("compares an estimated range's bounds as exact decimals, not as written", async () => {
+    // Equal bounds are a range of one figure; a longer string is not a larger
+    // one; and trailing or leading zeros do not move a figure.
+    for (const [min, max] of [
+      ["0.1", "0.10"],
+      ["0.10", "0.1"],
+      ["9.99999999", "10"],
+      ["010", "10.5"],
+      ["0.1", "0.100000001"],
+    ]) {
+      const handle = await submitWith({
+        ...BASE,
+        source: "estimated",
+        min_amount: min,
+        max_amount: max,
+      });
+      expect(handle.estimate, `${min}–${max}`).toMatchObject({
+        isEstimated: true,
+        minAmount: min,
+        maxAmount: max,
+      });
+    }
+  });
+
   it("reads a free quote as free, not unknown", async () => {
     const handle = await submitWith({ ...BASE, source: "free", amount: "0", amount_cents: 0 });
     expect(handle.estimate).toMatchObject({
@@ -416,6 +440,10 @@ describe("RequestHandle.estimate", () => {
       { ...BASE, source: "exact", amount: null, amount_cents: 4 },
       { ...BASE, source: "estimated", min_amount: "0.01" },
       { ...BASE, source: "estimated", max_amount: "0.05" },
+      // A reversed range: the lower bound is above the upper one.
+      { ...BASE, source: "estimated", min_amount: "0.08", max_amount: "0.02" },
+      { ...BASE, source: "estimated", min_amount: "10", max_amount: "9.99999999" },
+      { ...BASE, source: "estimated", min_amount: "0.100000001", max_amount: "0.1" },
       // A `free` quote without its "0", or carrying a charge.
       { ...BASE, source: "free" },
       { ...BASE, source: "free", amount: "0.04" },
