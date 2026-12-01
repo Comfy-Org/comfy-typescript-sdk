@@ -523,17 +523,22 @@ function compareDollars(a: string, b: string): number {
   return aPadded === bPadded ? 0 : aPadded < bPadded ? -1 : 1;
 }
 
+/** The decimals Router rounds a dollar figure to before dropping trailing zeros. */
+const ROUTER_DOLLAR_DECIMALS = 8;
+
 /**
  * Whether a cents figure restates a {@link DOLLARS} figure. The cents are
- * unrounded while the dollar string is written to a fixed number of decimals,
- * so they may differ by up to one unit at its last written decimal — a
- * sub-cent charge is rounded up rather than rendered as "0" — plus a
- * `number`'s own rounding. Anything further apart is two different figures.
+ * unrounded while Router rounds the dollar string to
+ * {@link ROUTER_DOLLAR_DECIMALS} decimals and then drops trailing zeros, so
+ * they may differ by up to one unit at that eighth decimal — a sub-cent charge
+ * below it is rounded up rather than rendered as "0" — plus a `number`'s own
+ * rounding. The tolerance is that fixed precision, not the digits written: a
+ * `"1"` is `1.00000000` with its zeros dropped, not a figure rounded to the
+ * dollar. Anything further apart is two different figures.
  */
 function centsRestate(dollars: string, cents: number): boolean {
-  const decimals = dollars.split(".")[1]?.length ?? 0;
   const expected = Number(dollars) * 100;
-  const slack = 100 * 10 ** -decimals + Math.abs(expected) * Number.EPSILON * 4;
+  const slack = 100 * 10 ** -ROUTER_DOLLAR_DECIMALS + Math.abs(expected) * Number.EPSILON * 4;
   return Math.abs(cents - expected) <= slack;
 }
 

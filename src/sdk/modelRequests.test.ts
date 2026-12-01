@@ -357,9 +357,10 @@ describe("RequestHandle.estimate", () => {
     }
   });
 
-  it("accepts cents that restate their dollar figure up to its last written decimal", async () => {
-    // The cents are unrounded, the dollars written to fixed decimals — and a
-    // sub-cent charge rounded up rather than shown as "0".
+  it("accepts cents that restate their dollar figure up to Router's eighth decimal", async () => {
+    // The cents are unrounded, the dollars rounded to eight decimals with the
+    // trailing zeros dropped — and a sub-cent charge rounded up rather than
+    // shown as "0".
     for (const [dollars, cents] of [
       ["0.07", 7],
       ["0.12345678", 12.3456784],
@@ -497,6 +498,18 @@ describe("RequestHandle.estimate", () => {
         max_amount_cents: 6.1,
       },
       { ...BASE, source: "exact", amount: "0.04", amount_cents: 400 },
+      // Fewer written digits are dropped zeros, not coarser rounding: "1" is
+      // 1.00000000, so 199 cents is a different figure, as is 5 beside "0.04".
+      { ...BASE, source: "exact", amount: "1", amount_cents: 199 },
+      { ...BASE, source: "exact", amount: "0.04", amount_cents: 5 },
+      {
+        ...BASE,
+        source: "estimated",
+        min_amount: "1",
+        max_amount: "2",
+        min_amount_cents: 100.5,
+        max_amount_cents: 200,
+      },
       // A negative cents or credits figure.
       {
         ...BASE,

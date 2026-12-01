@@ -29,7 +29,8 @@ entry. See CONTRIBUTING.md.
 - **A quote whose cents do not match its dollars now reads as no quote.**
   `handle.estimate` is `null` when `amount_cents`, `min_amount_cents` or
   `max_amount_cents` is not the dollar figure beside it in cents (allowing for
-  the dollar string's rounding), or when any cents or credits figure is
+  the dollar string's rounding to eight decimals, however few it writes), or
+  when any cents or credits figure is
   negative, instead of handing a budget check a figure the dollars contradict.
 
 ## [0.6.0] - 2026-11-25
