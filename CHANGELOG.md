@@ -36,6 +36,22 @@ entry. See CONTRIBUTING.md.
   truncated instead, and still raises the typed router error its status and
   `X-Comfy-Error-Type` name. The result read keeps its own `maxBytes`.
 
+### Fixed
+
+- **An `estimated` quote whose lower bound is above its upper bound now reads
+  as no quote.** `handle.estimate` is `null` for it, as it already is for a
+  range missing a bound, instead of handing back a reversed range nobody can
+  act on. The bounds are compared as exact decimals, so two figures that
+  differ only past a `number`'s precision are still ordered correctly. A
+  quote whose `min_amount_cents` is above its `max_amount_cents` reads as no
+  quote too, even when its dollar bounds are in order.
+- **A quote whose cents do not match its dollars now reads as no quote.**
+  `handle.estimate` is `null` when `amount_cents`, `min_amount_cents` or
+  `max_amount_cents` is not the dollar figure beside it in cents (allowing for
+  the dollar string's rounding to eight decimals, however few it writes), or
+  when any cents or credits figure is
+  negative, instead of handing a budget check a figure the dollars contradict.
+
 ## [0.6.0] - 2026-11-25
 
 ### Added

@@ -564,6 +564,49 @@ function text(value: unknown): string | null {
 /** A Router dollar figure: `"0.04"`, `"12"` — digits, an optional fraction, nothing else. */
 const DOLLARS = /^\d+(?:\.\d+)?$/;
 
+/**
+ * Compare two {@link DOLLARS} figures exactly: negative, zero or positive as
+ * `a` is below, equal to or above `b`. On the digits, not through `Number`,
+ * which would round two figures that differ past its precision into equal.
+ */
+function compareDollars(a: string, b: string): number {
+  const split = (figure: string): [string, string] => {
+    const [whole = "", fraction = ""] = figure.split(".");
+    // An index scan, not `/0+$/`: an unanchored trailing strip backtracks
+    // quadratically on a long run of zeros, and the figure is server-sent.
+    let end = fraction.length;
+    while (end > 0 && fraction[end - 1] === "0") end--;
+    return [whole.replace(/^0+/, ""), fraction.slice(0, end)];
+  };
+  const [aWhole, aFraction] = split(a);
+  const [bWhole, bFraction] = split(b);
+  if (aWhole.length !== bWhole.length) return aWhole.length - bWhole.length;
+  if (aWhole !== bWhole) return aWhole < bWhole ? -1 : 1;
+  const width = Math.max(aFraction.length, bFraction.length);
+  const aPadded = aFraction.padEnd(width, "0");
+  const bPadded = bFraction.padEnd(width, "0");
+  return aPadded === bPadded ? 0 : aPadded < bPadded ? -1 : 1;
+}
+
+/** The decimals Router rounds a dollar figure to before dropping trailing zeros. */
+const ROUTER_DOLLAR_DECIMALS = 8;
+
+/**
+ * Whether a cents figure restates a {@link DOLLARS} figure. The cents are
+ * unrounded while Router rounds the dollar string to
+ * {@link ROUTER_DOLLAR_DECIMALS} decimals and then drops trailing zeros, so
+ * they may differ by up to one unit at that eighth decimal — a sub-cent charge
+ * below it is rounded up rather than rendered as "0" — plus a `number`'s own
+ * rounding. The tolerance is that fixed precision, not the digits written: a
+ * `"1"` is `1.00000000` with its zeros dropped, not a figure rounded to the
+ * dollar. Anything further apart is two different figures.
+ */
+function centsRestate(dollars: string, cents: number): boolean {
+  const expected = Number(dollars) * 100;
+  const slack = 100 * 10 ** -ROUTER_DOLLAR_DECIMALS + Math.abs(expected) * Number.EPSILON * 4;
+  return Math.abs(cents - expected) <= slack;
+}
+
 function invalidResponse(
   message: string,
   requestId: string | null,
@@ -676,10 +719,12 @@ function requestIdOf(body: unknown, response: QueueResponse): string {
  * queued (and possibly billed) request into a failed call that lost its
  * handle. Any malformed shape — not an object, a required field missing or
  * not a non-empty string, an optional field present with the wrong type, a
- * dollar figure that is not a decimal numeral, an `exact` quote with no
- * `amount` or an `estimated` one missing a bound — reads as `null`, "no quote
- * available", rather than as a partial quote whose missing figure a caller
- * could mistake for zero.
+ * dollar figure that is not a decimal numeral, a negative cents or credits
+ * figure, a cents figure that does not restate the dollar figure beside it,
+ * an `exact` quote with no `amount`, an `estimated` one missing a bound or
+ * whose lower bound (in dollars or in cents) is above its upper one — reads
+ * as `null`, "no quote available", rather than as a partial quote whose
+ * missing figure a caller could mistake for zero.
  */
 export function costEstimateOf(value: unknown): CostEstimate | null {
   if (!isRecord(value)) return null;
@@ -705,10 +750,12 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
   // the whole object malformed.
   const optionalText = (field: unknown): string | null | undefined =>
     field === undefined || field === null ? null : typeof field === "string" ? field : undefined;
+  // A cost is never negative: `DOLLARS` refuses a sign, so the cents and
+  // credits figures restating it must not carry one either.
   const optionalNumber = (field: unknown): number | null | undefined =>
     field === undefined || field === null
       ? null
-      : typeof field === "number" && Number.isFinite(field)
+      : typeof field === "number" && Number.isFinite(field) && field >= 0
         ? field
         : undefined;
   // The contract's dollar string: a plain decimal, no sign and no exponent. An
@@ -738,6 +785,16 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
   ) {
     return null;
   }
+  // Each cents figure is its dollar figure again, for arithmetic. Ordering
+  // the two pairs separately is not enough: a quote whose cents describe a
+  // different figure from its dollars would hand a budget check the wrong one.
+  if (
+    (amount !== null && amountCents !== null && !centsRestate(amount, amountCents)) ||
+    (minAmount !== null && minAmountCents !== null && !centsRestate(minAmount, minAmountCents)) ||
+    (maxAmount !== null && maxAmountCents !== null && !centsRestate(maxAmount, maxAmountCents))
+  ) {
+    return null;
+  }
   const isExact = source === "exact";
   const isEstimated = source === "estimated";
   const isFree = source === "free";
@@ -758,6 +815,16 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
     return null;
   }
   if (isEstimated && (minAmount === null || maxAmount === null)) return null;
+  // A reversed range is a quote nobody can act on: neither bound can be
+  // trusted as the floor or the ceiling. The cents bounds are checked too,
+  // since they are the pair a caller does arithmetic on.
+  if (
+    isEstimated &&
+    ((minAmount !== null && maxAmount !== null && compareDollars(minAmount, maxAmount) > 0) ||
+      (minAmountCents !== null && maxAmountCents !== null && minAmountCents > maxAmountCents))
+  ) {
+    return null;
+  }
   return Object.freeze({
     source,
     isExact,
