@@ -2047,6 +2047,12 @@ describe("the status, submit and cancel envelope reads", () => {
         expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
         // Not the caller-actionable cap breach: there is no maxBytes to raise.
         expect(err.details).not.toHaveProperty("maxBytes");
+        // The recovery collects this request; a second subscribe would submit
+        // (and bill) another one under a fresh idempotency key.
+        expect(err.message).toContain(
+          "comfy.models.handle(model, details.queuedRequestId).get({ maxBytes })",
+        );
+        expect(err.message).not.toContain("subscribe()");
         // A verdict about the response, not a transport failure to retry.
         const statusReads = server.state.requests.filter((r) => r.path === STATUS_PATH);
         expect(statusReads).toHaveLength(1);
@@ -2080,12 +2086,53 @@ describe("the status, submit and cancel envelope reads", () => {
       expect(err).toBeInstanceOf(ComfyError);
       expect(err.code).toBe("invalid_response");
       expect(err.details?.maxEnvelopeBytes).toBe(ENVELOPE_CAP);
-      expect(err.message).toContain("pass a larger maxBytes");
+      expect(err.message).toContain("and a larger maxBytes");
 
       // ...but an explicit one does, so the generation stays collectable.
       const result = await handle.get({ maxBytes: 4 * ENVELOPE_CAP });
       expect(result.data).toEqual({ ok: true });
     });
+  });
+
+  it("does not advise a larger maxBytes for a status answer that could not be held at all", async () => {
+    // With the limit lifted, the only failure left is the runtime's own: a
+    // larger limit cannot fix that, so the error must not suggest one.
+    const marker = '{"request_id":"unholdable"}';
+    const realDecode = TextDecoder.prototype.decode;
+    const spy = vi.spyOn(TextDecoder.prototype, "decode").mockImplementation(function (
+      this: TextDecoder,
+      input,
+      options,
+    ) {
+      const text = realDecode.call(this, input, options);
+      if (text === marker) throw new RangeError("Invalid string length");
+      return text;
+    });
+    try {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = () => ({
+          status: 200,
+          body: marker,
+          contentType: "application/json",
+        });
+
+        const err = (await comfy.models
+          .handle(MODEL, REQUEST_ID)
+          .get({ maxBytes: null })
+          .catch((e: unknown) => e)) as ComfyError;
+
+        expect(err).toBeInstanceOf(ComfyError);
+        expect(err.code).toBe("invalid_response");
+        expect(err.cause).toBeInstanceOf(RangeError);
+        expect(err.message).toContain("could not be buffered with no envelope limit");
+        expect(err.message).not.toContain("maxBytes");
+        expect(err.details?.maxEnvelopeBytes).toBeNull();
+        expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
+      });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("still reads a 202 submit acceptance past the cap, whose request_id nothing else carries", async () => {

@@ -1123,13 +1123,15 @@ async function readEnvelope(response: Response, call: QueueCall): Promise<string
     }
     const bound =
       limit === null ? "with no envelope limit" : `under the ${String(limit)}-byte envelope limit`;
-    const what =
-      unholdable || "allocationFailedAt" in breach
-        ? `a body that could not be buffered ${bound} (see cause)`
-        : `a body past the ${String(limit)}-byte envelope limit`;
+    const unbuffered = unholdable || "allocationFailedAt" in breach;
+    const what = unbuffered
+      ? `a body that could not be buffered ${bound} (see cause)`
+      : `a body past the ${String(limit)}-byte envelope limit`;
+    // Raising the limit is advice only for a body that crossed it: one the
+    // runtime could not hold is not fixed by a larger (or a lifted) limit.
+    const hint = unbuffered || call.envelopeHint === undefined ? "" : `; ${call.envelopeHint}`;
     throw invalidResponse(
-      `the model queue's ${call.what} call answered ${String(response.status)} with ${what}` +
-        (call.envelopeHint === undefined ? "" : `; ${call.envelopeHint}`),
+      `the model queue's ${call.what} call answered ${String(response.status)} with ${what}${hint}`,
       response.headers.get(REQUEST_ID_HEADER),
       response.status,
       exc,
@@ -1327,8 +1329,11 @@ export class RequestHandle<TData = unknown> {
       // `subscribe` hands back no handle when this poll fails.
       envelopeDetails: { queuedRequestId: this.requestId },
       envelopeBytes: options.envelopeBytes,
+      // Point at the handle, not `subscribe`: a second `subscribe` submits a
+      // second (billable) generation unless the caller pinned its key.
       envelopeHint:
-        "pass a larger maxBytes to get() or subscribe() to read a status answer up to it",
+        "collect this request with comfy.models.handle(model, details.queuedRequestId)" +
+        ".get({ maxBytes }) and a larger maxBytes to read a status answer up to it",
     });
     return updateFrom(decode(response, [200]), response, this.requestId, true);
   }
