@@ -40,42 +40,12 @@ import type {
   JobWorkflowResponse,
   PostJobsData,
 } from "./generated/types.gen.js";
+import { normalizeProjectId, pathSegment, PROJECT_ID_HEADER } from "./projectId.js";
 import { iterateSse, type RawEvent } from "./sse.js";
 import { SDK_VERSION } from "./version.js";
 
 const API_PREFIX = "/api/v2";
 const DEFAULT_TIMEOUT_MS = 30_000;
-/** Request header that scopes a call to a Comfy Cloud project. */
-export const PROJECT_ID_HEADER = "X-Comfy-Project-ID";
-const PROJECT_ID_RE = /^[\x21-\x7e]{1,128}$/;
-
-/**
- * A project id as this SDK sends it: `undefined`, `null` and `""` mean unset;
- * anything else must be 1 to 128 visible ASCII characters, checked here so a
- * bad id fails before any request goes out (it lands in a header and in URL
- * paths).
- */
-export function normalizeProjectId(value: unknown): string | undefined {
-  if (value === undefined || value === null || value === "") return undefined;
-  if (typeof value !== "string" || !PROJECT_ID_RE.test(value)) {
-    throw new TypeError("projectId must be a string of 1 to 128 visible ASCII characters");
-  }
-  return value;
-}
-
-/** A required path id: like {@link normalizeProjectId}, but unset is an error. */
-function requireProjectId(value: unknown): string {
-  const id = normalizeProjectId(value);
-  if (id === undefined) throw new TypeError("projectId is required");
-  return id;
-}
-
-function requireNonEmpty(value: unknown, name: string): string {
-  if (typeof value !== "string" || value === "") {
-    throw new TypeError(`${name} must be a non-empty string`);
-  }
-  return value;
-}
 
 export interface RequestOptions {
   headers?: Record<string, string>;
@@ -91,8 +61,6 @@ export interface RequestOptions {
   /** Defaults to `"follow"`; `getAssetContentUrl` passes `"manual"` so it can
    * read a redirect's `Location` instead of following it. */
   redirect?: "follow" | "manual" | "error";
-  /** Overrides the client's default {@link ComfyLowOptions.projectId} for this call. */
-  projectId?: string;
 }
 
 export interface ComfyLowOptions {
@@ -114,9 +82,9 @@ export interface ComfyLowOptions {
    */
   clientInfo?: string;
   /**
-   * Default project, sent as `X-Comfy-Project-ID` on every request to this
-   * client's own origin (never to another host). Unset means the
-   * workspace's default project.
+   * Default project, sent as `X-Comfy-Project-ID` on job submission and on
+   * asset creation and lookup only — the calls the server scopes by project.
+   * Unset means the workspace's default project.
    */
   projectId?: string;
 }
@@ -333,7 +301,7 @@ export class ComfyLow {
     }
   }
 
-  private buildHeaders(url: string, extra?: Record<string, string>, projectId?: string): Headers {
+  private buildHeaders(url: string, extra?: Record<string, string>): Headers {
     const headers = new Headers();
     // Only authenticate when a key is set (a local proxy fronts a ComfyUI
     // with no auth, so we never leak credentials it does not want) AND the
@@ -343,12 +311,6 @@ export class ComfyLow {
     // host, the bearer token must not follow it there.
     if (this.#apiKey && this.isSameOrigin(url)) {
       headers.set("Authorization", `Bearer ${this.#apiKey}`);
-    }
-    // Same origin only, like the bearer token: a project id must never reach
-    // another host (the Router included).
-    const project = normalizeProjectId(projectId) ?? this.projectId;
-    if (project !== undefined && this.isSameOrigin(url)) {
-      headers.set(PROJECT_ID_HEADER, project);
     }
     if (extra) {
       for (const [key, value] of Object.entries(extra)) {
@@ -394,7 +356,7 @@ export class ComfyLow {
    */
   async request(method: string, path: string, options: RequestOptions = {}): Promise<Response> {
     const url = this.urlFor(path);
-    const headers = this.buildHeaders(url, options.headers, options.projectId);
+    const headers = this.buildHeaders(url, options.headers);
     let body = options.body;
     if (options.json !== undefined) {
       headers.set("Content-Type", "application/json");
@@ -415,6 +377,21 @@ export class ComfyLow {
     // the server request id along with the request. Skipped for an injected
     // `fetch`, whose transport is the caller's to configure.
     return this.fetchImpl(url, this.ownsTransport ? withInactivityLimits(init, timeoutMs) : init);
+  }
+
+  /**
+   * Adds `X-Comfy-Project-ID` (the per-call id, else the client default) to
+   * `headers`. Called only by the four project-scoped calls; never put it in
+   * {@link buildHeaders}, or it follows redirects (fetch keeps custom headers
+   * across origins and drops only `Authorization`).
+   */
+  private withProject(
+    headers: Record<string, string>,
+    projectId: string | undefined,
+  ): Record<string, string> {
+    const project = normalizeProjectId(projectId) ?? this.projectId;
+    if (project !== undefined) headers[PROJECT_ID_HEADER] = project;
+    return headers;
   }
 
   private async parseOrRaise<T>(response: Response, ok: readonly number[]): Promise<T> {
@@ -471,9 +448,8 @@ export class ComfyLow {
       headers["Idempotency-Key"] = options.idempotencyKey;
     }
     const response = await this.request("POST", "/assets", {
-      headers,
+      headers: this.withProject(headers, options.projectId),
       body: form,
-      projectId: options.projectId,
       signal: options.signal,
       timeoutMs: options.timeoutMs,
     });
@@ -494,8 +470,8 @@ export class ComfyLow {
     if (options.filePath !== undefined) json.file_path = options.filePath;
     if (options.tags !== undefined) json.tags = [...options.tags];
     const response = await this.request("POST", "/assets/from-hash", {
+      headers: this.withProject({}, options.projectId),
       json,
-      projectId: options.projectId,
       signal: options.signal,
     });
     return this.parseOrRaise<Asset>(response, [200, 201]);
@@ -507,7 +483,7 @@ export class ComfyLow {
     options: { projectId?: string; signal?: AbortSignal } = {},
   ): Promise<boolean> {
     const response = await this.request("HEAD", `/assets/by-hash/${encodeURIComponent(hash)}`, {
-      projectId: options.projectId,
+      headers: this.withProject({}, options.projectId),
       signal: options.signal,
     });
     if (response.status === 200) return true;
@@ -632,9 +608,8 @@ export class ComfyLow {
       json.metadata = options.metadata;
     }
     const response = await this.request("POST", "/jobs", {
-      headers,
+      headers: this.withProject(headers, options.projectId),
       json,
-      projectId: options.projectId,
       signal: options.signal,
     });
     return this.parseOrRaise<Job>(response, [201]);
@@ -771,7 +746,7 @@ export class ComfyLow {
 
   /** `GET /api/v2/projects/{project_id}`. */
   async getProject(projectId: string, options: { signal?: AbortSignal } = {}): Promise<Project> {
-    const path = `/projects/${encodeURIComponent(requireProjectId(projectId))}`;
+    const path = `/projects/${pathSegment(projectId, "projectId")}`;
     const response = await this.request("GET", path, { signal: options.signal });
     return this.parseOrRaise<Project>(response, [200]);
   }
@@ -781,7 +756,7 @@ export class ComfyLow {
     projectId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<ProjectMemberList> {
-    const path = `/projects/${encodeURIComponent(requireProjectId(projectId))}/members`;
+    const path = `/projects/${pathSegment(projectId, "projectId")}/members`;
     const response = await this.request("GET", path, { signal: options.signal });
     return this.parseOrRaise<ProjectMemberList>(response, [200]);
   }
@@ -813,9 +788,15 @@ export class ComfyLow {
   }
 }
 
+function requireNonEmpty(value: unknown, name: string): string {
+  if (typeof value !== "string" || value === "") {
+    throw new TypeError(`${name} must be a non-empty string`);
+  }
+  return value;
+}
+
 function memberPath(projectId: string, userId: string): string {
-  const project = encodeURIComponent(requireProjectId(projectId));
-  return `/projects/${project}/members/${encodeURIComponent(requireNonEmpty(userId, "userId"))}`;
+  return `/projects/${pathSegment(projectId, "projectId")}/members/${pathSegment(userId, "userId")}`;
 }
 
 // The exact set of operationIds the transport must cover; the spec-coverage

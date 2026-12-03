@@ -22,12 +22,13 @@ entry. See CONTRIBUTING.md.
 - **Comfy Cloud projects (preview, for workspaces with Projects enabled).**
   `new Comfy({ projectId })` sets a default project, and `submit()`, `run()`
   and the `client.assets.from*` constructors take a per-call `projectId` that
-  wins over it. The id is sent as `X-Comfy-Project-ID` to the client's own
-  deployment only, never to another host, and is checked locally (1 to 128
-  visible ASCII characters) before any request. With no project set, requests
-  are unchanged. `client.projects` lists, creates and reads projects and
-  manages their members (`list`, `create`, `get`, `listMembers`, `setMember`,
-  `removeMember`). A workspace without Projects raises `Forbidden` with code
+  wins over it; an empty per-call `projectId` counts as unset. The id is sent
+  as `X-Comfy-Project-ID` to the API origin on job submission and on asset
+  creation and lookup only, and is checked locally (1 to 128 visible ASCII
+  characters) before any request. With no project set, requests are
+  unchanged. `client.projects` lists, creates (sending only `name` and
+  `description`) and reads projects and manages their members (`list`,
+  `create`, `get`, `listMembers`, `setMember`, `removeMember`). A workspace without Projects raises `Forbidden` with code
   `projects_not_available`; `permission_denied` and `project_frozen` raise
   `Forbidden` too.
 

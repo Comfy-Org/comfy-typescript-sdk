@@ -22,8 +22,6 @@ export { type RawEvent, iterateSse } from "./sse.js";
 export {
   buildUserAgent,
   ComfyLow,
-  normalizeProjectId,
-  PROJECT_ID_HEADER,
   OPERATION_IDS,
   OPERATION_METHODS,
   type ComfyLowOptions,

@@ -42,7 +42,8 @@
  */
 
 import type { AssetReference, JobMetadata } from "../low/index.js";
-import { ApiError, ComfyLow, normalizeProjectId, type ComfyLowOptions } from "../low/index.js";
+import { ApiError, ComfyLow, type ComfyLowOptions } from "../low/index.js";
+import { normalizeProjectId } from "../low/projectId.js";
 import { abortableSleep } from "./abortable-sleep.js";
 import { AssetFactory } from "./assets.js";
 import { Projects } from "./projects.js";
@@ -223,8 +224,9 @@ export interface ComfyOptions {
   clientInfo?: string;
   /**
    * Default Comfy Cloud project for jobs and asset uploads, sent as
-   * `X-Comfy-Project-ID` to this client's own deployment only. A per-call
-   * `projectId` wins over it; unset means the workspace's default project.
+   * `X-Comfy-Project-ID` on job submission and asset creation and lookup
+   * only. A non-empty per-call `projectId` wins over it; unset means the
+   * workspace's default project.
    * Must be 1 to 128 visible ASCII characters, else the constructor throws a
    * `TypeError`.
    */

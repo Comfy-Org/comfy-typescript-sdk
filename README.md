@@ -1065,8 +1065,9 @@ following it would fetch the same pages forever.
 
 Available to workspaces with Projects enabled. A project scopes jobs and
 uploaded assets on Comfy Cloud. Set a default for the client, or pass
-`projectId` per call; the per-call value wins, and with neither the
-workspace's default project is used, exactly as before.
+`projectId` per call; the per-call value wins, an empty per-call
+`projectId` counts as unset (the client default applies), and with neither
+the workspace's default project is used, exactly as before.
 
 ```ts
 const client = new Comfy({ projectId: "p-..." }); // default for this client
@@ -1081,18 +1082,22 @@ const { members } = await client.projects.listMembers(project.id);
 await client.projects.removeMember(project.id, "user-id");
 ```
 
-The id travels as the `X-Comfy-Project-ID` header, only to the client's own
-deployment. It must be 1 to 128 visible ASCII characters, or the SDK throws a
-`TypeError` before sending anything. A workflow's uncommitted assets upload
+The id travels as the `X-Comfy-Project-ID` header, sent to the client's own
+API origin on job submission and on asset creation and lookup only. Job
+reads, cancels, logs, downloads and the `client.projects` calls never carry
+it. It must be 1 to 128 visible ASCII characters, or the SDK throws a
+`TypeError` before sending anything; a project or user id of `.` or `..` is
+rejected the same way. A workflow's uncommitted assets upload
 into the project of the `submit()`/`run()` that uses them, unless the handle
 names its own; a handle that is already uploaded is not uploaded again.
 Job reads, cancels and logs find the job in the project it was created in.
-`Project` and `ProjectMember` keep any field the server adds, and roles are
-plain strings (`viewer`, `editor`, `project_admin`).
+`create()` sends only `name` and `description`. `Project` and
+`ProjectMember` keep any field the server adds, and roles are plain strings
+(`viewer`, `editor`, `project_admin`).
 
 On a workspace without Projects, `client.projects` raises `Forbidden` with
-code `projects_not_available` ("Projects is not enabled for this
-workspace"). `permission_denied` and `project_frozen` raise `Forbidden`, a
+code `projects_not_available`, carrying the server's message (or "Projects
+is not enabled for this workspace" when it sends none). `permission_denied` and `project_frozen` raise `Forbidden`, a
 missing project `NotFound`, and the other project codes
 (`project_name_taken`, `project_limit_reached`, `not_workspace_member`,
 `project_id_invalid`) a `ComfyError` carrying that `code`.

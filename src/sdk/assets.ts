@@ -14,7 +14,8 @@
 
 import { basename, extname } from "node:path";
 
-import { normalizeProjectId, type Asset as LowAsset, type ComfyLow } from "../low/index.js";
+import type { Asset as LowAsset, ComfyLow } from "../low/index.js";
+import { normalizeProjectId } from "../low/projectId.js";
 import { ASSET_HANDLE, assetReference, newIdempotencyKey } from "./core.js";
 import { translate } from "./exceptions.js";
 import { hashBytes, hashFile } from "./hashing.js";

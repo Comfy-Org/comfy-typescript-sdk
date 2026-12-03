@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { StubServer } from "../../test/support/stub-server.js";
-import { ComfyLow, PROJECT_ID_HEADER } from "../low/index.js";
+import { ComfyLow } from "../low/index.js";
+import { PROJECT_ID_HEADER } from "../low/projectId.js";
 import { BASE_URL_ENV_VAR, Comfy } from "./client.js";
 import { CREDENTIALS_ENV_VAR } from "./credentials.js";
 import { ComfyError, Forbidden, NotFound } from "./exceptions.js";
@@ -69,6 +70,72 @@ describe("projects", () => {
       expect(server.state.projectIdHeaders[1].path).toBe("/api/v2/assets/from-hash");
     });
 
+    it("lets the handle's own projectId win over the call's and the client default", async () => {
+      const client = new Comfy({ projectId: "p-default" });
+      const wf = client.workflows.fromJson({ "1": { inputs: {} } });
+      wf.setInput(
+        "1",
+        "image",
+        client.assets.fromBytes(new Uint8Array([7]), { projectId: "p-asset" }),
+      );
+      await client.submit(wf, { projectId: "p-call" });
+      expect(server.state.projectIdHeaders.map((r) => `${r.method} ${r.value}`)).toEqual([
+        "HEAD p-asset",
+        "POST p-asset",
+        "POST p-call",
+      ]);
+    });
+
+    it("sends no project header on job reads, output downloads or asset reads", async () => {
+      const client = new Comfy({ projectId: "p-default" });
+      const job = await client.run(client.workflows.fromJson({ "1": {} }));
+      await client.jobs.get(job.id);
+      await job.outputs[0].toBytes();
+      await client.assets.get("asset_01");
+      await new ComfyLow(server.baseUrl, "k", { projectId: "p-default" }).getAssetContent("a1");
+      const reads = server.state.projectIdHeaders.filter((r) => r.method === "GET");
+      expect(reads.map((r) => r.path)).toEqual(
+        expect.arrayContaining([
+          `/api/v2/jobs/${job.id}`,
+          "/api/v2/assets/asset_01",
+          "/api/v2/assets/a1/content",
+        ]),
+      );
+      expect(
+        reads.some((r) => r.path.endsWith("/content") && r.path !== "/api/v2/assets/a1/content"),
+      ).toBe(true);
+      expect(reads.map((r) => r.value)).toEqual(reads.map(() => null));
+    });
+
+    it("does not carry the project header across a download redirect", async () => {
+      const storage = new StubServer();
+      await storage.start();
+      try {
+        server.state.contentRedirectOrigin = storage.baseUrl;
+        const low = new ComfyLow(server.baseUrl, "k", { projectId: "p-default" });
+        const response = await low.getAssetContent("a1");
+        await response.arrayBuffer();
+        expect(storage.state.projectIdHeaders).toEqual([
+          { method: "GET", path: "/api/v2/assets/a1/content", value: null },
+        ]);
+        expect(storage.state.lastAuthorizationHeader).toBeNull();
+      } finally {
+        await storage.stop();
+      }
+    });
+
+    it("sends no project header on the projects calls", async () => {
+      const client = new Comfy({ projectId: "p-default" });
+      await client.projects.list();
+      await client.projects.create({ name: "n" });
+      await client.projects.get("p-1");
+      await client.projects.listMembers("p-1");
+      await client.projects.setMember("p-1", "u-1", "editor");
+      await client.projects.removeMember("p-1", "u-1");
+      expect(server.state.projectIdHeaders).toHaveLength(6);
+      expect(server.state.projectIdHeaders.every((r) => r.value === null)).toBe(true);
+    });
+
     it("sends nothing when no project is set anywhere, and the request is unchanged", async () => {
       const seen: [string, string][][] = [];
       const recording: typeof fetch = (input, init) => {
@@ -94,9 +161,8 @@ describe("projects", () => {
         await low.getJob(`${other.baseUrl}/api/v2/jobs/job_01`);
         expect(other.state.lastProjectIdHeader).toBeNull();
         expect(other.state.lastAuthorizationHeader).toBeNull();
-        await low.getJob("job_01");
+        await low.postJobs({ "1": {} });
         expect(server.state.lastProjectIdHeader).toBe("p-default");
-        expect(server.state.lastAuthorizationHeader).toBe("Bearer k");
       } finally {
         await other.stop();
       }
@@ -183,6 +249,17 @@ describe("projects", () => {
       });
     });
 
+    it.each([".", ".."])("rejects %j as a project or user id path segment", async (dot) => {
+      const client = new Comfy();
+      await expect(client.projects.get(dot)).rejects.toThrow(TypeError);
+      await expect(client.projects.listMembers(dot)).rejects.toThrow(TypeError);
+      await expect(client.projects.setMember(dot, "u-1", "editor")).rejects.toThrow(TypeError);
+      await expect(client.projects.setMember("p-1", dot, "editor")).rejects.toThrow(TypeError);
+      await expect(client.projects.removeMember(dot, "u-1")).rejects.toThrow(TypeError);
+      await expect(client.projects.removeMember("p-1", dot)).rejects.toThrow(TypeError);
+      expect(server.state.lastProjectsRequest).toBeNull();
+    });
+
     it("rejects an empty project or user id locally", async () => {
       const client = new Comfy();
       await expect(client.projects.get("")).rejects.toThrow(TypeError);
@@ -193,18 +270,17 @@ describe("projects", () => {
   });
 
   describe("error mapping", () => {
-    it("projects_not_available raises Forbidden with a clear message", async () => {
-      server.state.projectsError = {
-        status: 403,
-        code: "projects_not_available",
-        message: "nope",
-      };
+    it.each([
+      ["the server's message", "Projects are off here", "Projects are off here"],
+      ["a clear default for an empty message", "", "Projects is not enabled for this workspace"],
+    ])("projects_not_available raises Forbidden with %s", async (_label, sent, expected) => {
+      server.state.projectsError = { status: 403, code: "projects_not_available", message: sent };
       const err = await new Comfy().projects.list().catch((e: unknown) => e);
       expect(err).toBeInstanceOf(Forbidden);
       expect(err).toMatchObject({
         code: "projects_not_available",
         httpStatus: 403,
-        message: "Projects is not enabled for this workspace",
+        message: expected,
       });
     });
 

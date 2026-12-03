@@ -289,7 +289,7 @@ export function toSdkError(exc: ApiError): ComfyError {
   // Own-property lookup: the code is server-controlled (see low/errors.ts).
   const cls = Object.hasOwn(BY_CODE, exc.code) ? BY_CODE[exc.code] : ComfyError;
   const message =
-    exc.code === "projects_not_available"
+    exc.code === "projects_not_available" && exc.message === `HTTP ${exc.httpStatus}`
       ? "Projects is not enabled for this workspace"
       : exc.message;
   return new cls(message, {
