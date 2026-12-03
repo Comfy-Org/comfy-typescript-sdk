@@ -40,6 +40,7 @@ import type {
   JobWorkflowResponse,
   PostJobsData,
 } from "./generated/types.gen.js";
+import { normalizeProjectId, pathSegment, PROJECT_ID_HEADER } from "./projectId.js";
 import { iterateSse, type RawEvent } from "./sse.js";
 import { SDK_VERSION } from "./version.js";
 
@@ -80,6 +81,58 @@ export interface ComfyLowOptions {
    * Opt-in; omitted by default.
    */
   clientInfo?: string;
+  /**
+   * Default project, sent as `X-Comfy-Project-ID` on job submission and on
+   * asset creation and lookup only — the calls the server scopes by project.
+   * Unset means the workspace's default project.
+   */
+  projectId?: string;
+}
+
+/**
+ * A Comfy Cloud project. Open: fields beyond the typed ones are kept as sent.
+ * Preview — available to workspaces with Projects enabled.
+ */
+export interface Project {
+  id: string;
+  name: string;
+  description?: string | null;
+  [key: string]: unknown;
+}
+
+/** A project member. `role` is a plain string (`viewer`, `editor`, `project_admin`, ...). */
+export interface ProjectMember {
+  user_id: string;
+  role: string;
+  [key: string]: unknown;
+}
+
+/** Return shape of {@link ComfyLow.listProjects}. */
+export interface ProjectList {
+  projects: Project[];
+  quota: {
+    max_active: number;
+    active: number;
+    can_create: boolean;
+    denied_reasons?: string[];
+    [key: string]: unknown;
+  };
+  projects_in_use?: unknown;
+  [key: string]: unknown;
+}
+
+/** Return shape of {@link ComfyLow.listProjectMembers}. */
+export interface ProjectMemberList {
+  members: ProjectMember[];
+  workspace_access?: unknown[];
+  [key: string]: unknown;
+}
+
+/** Request body of {@link ComfyLow.createProject}. */
+export interface CreateProjectBody {
+  name: string;
+  description?: string;
+  [key: string]: unknown;
 }
 
 /** Return shape of {@link ComfyLow.getAssetContentUrl}. */
@@ -205,6 +258,7 @@ export class ComfyLow {
   private readonly ownsTransport: boolean;
   private readonly defaultTimeoutMs: number;
   private readonly userAgent: string;
+  private readonly projectId?: string;
 
   constructor(baseUrl: string, apiKey?: string, options: ComfyLowOptions = {}) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
@@ -213,6 +267,7 @@ export class ComfyLow {
     this.ownsTransport = options.fetch === undefined;
     this.defaultTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.userAgent = buildUserAgent(options.clientInfo);
+    this.projectId = normalizeProjectId(options.projectId);
   }
 
   private urlFor(path: string): string {
@@ -324,6 +379,21 @@ export class ComfyLow {
     return this.fetchImpl(url, this.ownsTransport ? withInactivityLimits(init, timeoutMs) : init);
   }
 
+  /**
+   * Adds `X-Comfy-Project-ID` (the per-call id, else the client default) to
+   * `headers`. Called only by the four project-scoped calls; never put it in
+   * {@link buildHeaders}, or it follows redirects (fetch keeps custom headers
+   * across origins and drops only `Authorization`).
+   */
+  private withProject(
+    headers: Record<string, string>,
+    projectId: string | undefined,
+  ): Record<string, string> {
+    const project = normalizeProjectId(projectId) ?? this.projectId;
+    if (project !== undefined) headers[PROJECT_ID_HEADER] = project;
+    return headers;
+  }
+
   private async parseOrRaise<T>(response: Response, ok: readonly number[]): Promise<T> {
     if (ok.includes(response.status)) {
       if (response.status === 204 || response.headers.get("Content-Length") === "0") {
@@ -354,6 +424,7 @@ export class ComfyLow {
       expectedHash?: string;
       tags?: readonly string[];
       idempotencyKey?: string;
+      projectId?: string;
       signal?: AbortSignal;
       timeoutMs?: number | null;
     } = {},
@@ -377,7 +448,7 @@ export class ComfyLow {
       headers["Idempotency-Key"] = options.idempotencyKey;
     }
     const response = await this.request("POST", "/assets", {
-      headers,
+      headers: this.withProject(headers, options.projectId),
       body: form,
       signal: options.signal,
       timeoutMs: options.timeoutMs,
@@ -388,12 +459,18 @@ export class ComfyLow {
   /** `POST /api/v2/assets/from-hash` — dedup mint over existing bytes. */
   async assetFromHash(
     hash: string,
-    options: { filePath?: string; tags?: readonly string[]; signal?: AbortSignal } = {},
+    options: {
+      filePath?: string;
+      tags?: readonly string[];
+      projectId?: string;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<Asset> {
     const json: AssetFromHashData["body"] = { hash };
     if (options.filePath !== undefined) json.file_path = options.filePath;
     if (options.tags !== undefined) json.tags = [...options.tags];
     const response = await this.request("POST", "/assets/from-hash", {
+      headers: this.withProject({}, options.projectId),
       json,
       signal: options.signal,
     });
@@ -401,8 +478,12 @@ export class ComfyLow {
   }
 
   /** `HEAD /api/v2/assets/by-hash/{hash}` — existence probe. */
-  async headAssetByHash(hash: string, options: { signal?: AbortSignal } = {}): Promise<boolean> {
+  async headAssetByHash(
+    hash: string,
+    options: { projectId?: string; signal?: AbortSignal } = {},
+  ): Promise<boolean> {
     const response = await this.request("HEAD", `/assets/by-hash/${encodeURIComponent(hash)}`, {
+      headers: this.withProject({}, options.projectId),
       signal: options.signal,
     });
     if (response.status === 200) return true;
@@ -509,6 +590,7 @@ export class ComfyLow {
       idempotencyKey?: string;
       extraData?: PostJobsData["body"]["extra_data"];
       metadata?: JobMetadata;
+      projectId?: string;
       signal?: AbortSignal;
     } = {},
   ): Promise<Job> {
@@ -525,7 +607,11 @@ export class ComfyLow {
     if (options.metadata && Object.keys(options.metadata).length > 0) {
       json.metadata = options.metadata;
     }
-    const response = await this.request("POST", "/jobs", { headers, json, signal: options.signal });
+    const response = await this.request("POST", "/jobs", {
+      headers: this.withProject(headers, options.projectId),
+      json,
+      signal: options.signal,
+    });
     return this.parseOrRaise<Job>(response, [201]);
   }
 
@@ -637,6 +723,80 @@ export class ComfyLow {
     const response = await this.request("POST", path, { signal: options.signal });
     return this.parseOrRaise<Job>(response, [200]);
   }
+
+  // -- projects (preview; not in spec/openapi.yaml yet) ---------------------
+
+  /** `GET /api/v2/projects` — the projects the caller can see, plus the quota. */
+  async listProjects(options: { signal?: AbortSignal } = {}): Promise<ProjectList> {
+    const response = await this.request("GET", "/projects", { signal: options.signal });
+    return this.parseOrRaise<ProjectList>(response, [200]);
+  }
+
+  /** `POST /api/v2/projects`. */
+  async createProject(
+    body: CreateProjectBody,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<Project> {
+    const response = await this.request("POST", "/projects", {
+      json: body,
+      signal: options.signal,
+    });
+    return this.parseOrRaise<Project>(response, [200, 201]);
+  }
+
+  /** `GET /api/v2/projects/{project_id}`. */
+  async getProject(projectId: string, options: { signal?: AbortSignal } = {}): Promise<Project> {
+    const path = `/projects/${pathSegment(projectId, "projectId")}`;
+    const response = await this.request("GET", path, { signal: options.signal });
+    return this.parseOrRaise<Project>(response, [200]);
+  }
+
+  /** `GET /api/v2/projects/{project_id}/members`. */
+  async listProjectMembers(
+    projectId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ProjectMemberList> {
+    const path = `/projects/${pathSegment(projectId, "projectId")}/members`;
+    const response = await this.request("GET", path, { signal: options.signal });
+    return this.parseOrRaise<ProjectMemberList>(response, [200]);
+  }
+
+  /** `PUT /api/v2/projects/{project_id}/members/{user_id}` — adds the member or changes their role. */
+  async setProjectMember(
+    projectId: string,
+    userId: string,
+    role: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ProjectMember> {
+    const response = await this.request("PUT", memberPath(projectId, userId), {
+      json: { role: requireNonEmpty(role, "role") },
+      signal: options.signal,
+    });
+    return this.parseOrRaise<ProjectMember>(response, [200, 201]);
+  }
+
+  /** `DELETE /api/v2/projects/{project_id}/members/{user_id}`. */
+  async removeProjectMember(
+    projectId: string,
+    userId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<void> {
+    const response = await this.request("DELETE", memberPath(projectId, userId), {
+      signal: options.signal,
+    });
+    await this.parseOrRaise<void>(response, [204]);
+  }
+}
+
+function requireNonEmpty(value: unknown, name: string): string {
+  if (typeof value !== "string" || value === "") {
+    throw new TypeError(`${name} must be a non-empty string`);
+  }
+  return value;
+}
+
+function memberPath(projectId: string, userId: string): string {
+  return `/projects/${pathSegment(projectId, "projectId")}/members/${pathSegment(userId, "userId")}`;
 }
 
 // The exact set of operationIds the transport must cover; the spec-coverage
