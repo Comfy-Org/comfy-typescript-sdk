@@ -42,9 +42,10 @@
  */
 
 import type { AssetReference, JobMetadata } from "../low/index.js";
-import { ApiError, ComfyLow, type ComfyLowOptions } from "../low/index.js";
+import { ApiError, ComfyLow, normalizeProjectId, type ComfyLowOptions } from "../low/index.js";
 import { abortableSleep } from "./abortable-sleep.js";
 import { AssetFactory } from "./assets.js";
+import { Projects } from "./projects.js";
 import { CREDENTIALS_ENV_VAR } from "./credentials.js";
 import {
   findAssetHandles,
@@ -220,6 +221,14 @@ export interface ComfyOptions {
   /** Appended to the SDK's default `User-Agent` as `app/{clientInfo}` — lets
    * an app built on this SDK attribute its own traffic in request logs. */
   clientInfo?: string;
+  /**
+   * Default Comfy Cloud project for jobs and asset uploads, sent as
+   * `X-Comfy-Project-ID` to this client's own deployment only. A per-call
+   * `projectId` wins over it; unset means the workspace's default project.
+   * Must be 1 to 128 visible ASCII characters, else the constructor throws a
+   * `TypeError`.
+   */
+  projectId?: string;
 }
 
 function guardUiFormat(workflow: Workflow): void {
@@ -248,6 +257,8 @@ export class Comfy {
   readonly assets: AssetFactory;
   readonly workflows: WorkflowFactory;
   readonly jobs: JobFactory;
+  /** Projects and their members. Preview — available to workspaces with Projects enabled. */
+  readonly projects: Projects;
 
   /**
    * Connect to Comfy Cloud, or to whatever deployment `COMFY_BASE_URL` names.
@@ -269,17 +280,23 @@ export class Comfy {
       timeoutMs: options.timeoutMs,
       fetch: options.fetch,
       clientInfo: options.clientInfo,
+      projectId: options.projectId,
     });
     this.assets = new AssetFactory(this.low);
     this.workflows = new WorkflowFactory();
     this.jobs = new JobFactory(this.low);
+    this.projects = new Projects(this.low);
   }
 
-  private async materialize(workflow: Workflow, signal?: AbortSignal): Promise<WorkflowGraph> {
+  private async materialize(
+    workflow: Workflow,
+    signal?: AbortSignal,
+    projectId?: string,
+  ): Promise<WorkflowGraph> {
     const handles = findAssetHandles(workflow.json);
     const refs = new Map<AssetHandleLike, AssetReference>();
     for (const handle of handles) {
-      refs.set(handle, await handle.asReference(signal));
+      refs.set(handle, await handle.asReference(signal, { projectId }));
     }
     return substituteAssetHandles(workflow.json, refs) as WorkflowGraph;
   }
@@ -310,6 +327,9 @@ export class Comfy {
    * as is: the server checks its limits and rejects a bad map with a
    * `ComfyError` of code `metadata_invalid`, whose message names the key.
    * Omit it and the request is the same as before.
+   *
+   * Pass `projectId` to run the job — and upload the workflow's uncommitted
+   * assets — in that Comfy Cloud project instead of the client's default.
    */
   async submit(
     workflow: Workflow,
@@ -317,11 +337,13 @@ export class Comfy {
       idempotencyKey?: string;
       apiKey?: string;
       metadata?: JobMetadata;
+      projectId?: string;
       signal?: AbortSignal;
     } = {},
   ): Promise<Job> {
     guardUiFormat(workflow);
-    const graph = await this.materialize(workflow, options.signal);
+    const projectId = normalizeProjectId(options.projectId);
+    const graph = await this.materialize(workflow, options.signal, projectId);
     const key = options.idempotencyKey ?? newIdempotencyKey();
     // A falsy apiKey (undefined or "") means "no key" — send no extra_data,
     // matching the Python SDK's behavior so the two stay in lockstep.
@@ -332,6 +354,7 @@ export class Comfy {
           idempotencyKey: key,
           extraData,
           metadata: options.metadata,
+          projectId,
           signal: options.signal,
         }),
       options.signal,
@@ -432,9 +455,13 @@ export class Comfy {
   /** Submit, then poll to terminal (authoritative). Throws on failure. */
   async run(
     workflow: Workflow,
-    options: { timeoutMs?: number; apiKey?: string; signal?: AbortSignal } = {},
+    options: { timeoutMs?: number; apiKey?: string; projectId?: string; signal?: AbortSignal } = {},
   ): Promise<Job> {
-    const job = await this.submit(workflow, { apiKey: options.apiKey, signal: options.signal });
+    const job = await this.submit(workflow, {
+      apiKey: options.apiKey,
+      projectId: options.projectId,
+      signal: options.signal,
+    });
     return options.timeoutMs === undefined
       ? job.result(options.signal)
       : runWithTimeout(job, options.timeoutMs, options.signal);

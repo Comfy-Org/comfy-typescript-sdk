@@ -1061,6 +1061,42 @@ one of code `invalid_cursor`. A server that hands back a `next_cursor` the walk
 has already followed raises a `ComfyError` of code `unexpected_response`, since
 following it would fetch the same pages forever.
 
+## Projects (preview)
+
+Available to workspaces with Projects enabled. A project scopes jobs and
+uploaded assets on Comfy Cloud. Set a default for the client, or pass
+`projectId` per call; the per-call value wins, and with neither the
+workspace's default project is used, exactly as before.
+
+```ts
+const client = new Comfy({ projectId: "p-..." }); // default for this client
+
+const job = await client.run(wf, { projectId: "p-other" }); // this run only
+const photo = client.assets.fromFile("photo.png", { projectId: "p-other" });
+
+const { projects, quota } = await client.projects.list();
+const project = await client.projects.create({ name: "Campaign", description: "Q1 assets" });
+await client.projects.setMember(project.id, "user-id", "editor");
+const { members } = await client.projects.listMembers(project.id);
+await client.projects.removeMember(project.id, "user-id");
+```
+
+The id travels as the `X-Comfy-Project-ID` header, only to the client's own
+deployment. It must be 1 to 128 visible ASCII characters, or the SDK throws a
+`TypeError` before sending anything. A workflow's uncommitted assets upload
+into the project of the `submit()`/`run()` that uses them, unless the handle
+names its own; a handle that is already uploaded is not uploaded again.
+Job reads, cancels and logs find the job in the project it was created in.
+`Project` and `ProjectMember` keep any field the server adds, and roles are
+plain strings (`viewer`, `editor`, `project_admin`).
+
+On a workspace without Projects, `client.projects` raises `Forbidden` with
+code `projects_not_available` ("Projects is not enabled for this
+workspace"). `permission_denied` and `project_frozen` raise `Forbidden`, a
+missing project `NotFound`, and the other project codes
+(`project_name_taken`, `project_limit_reached`, `not_workspace_member`,
+`project_id_invalid`) a `ComfyError` carrying that `code`.
+
 ## The workflow behind a job
 
 A job handle rehydrated by ID alone — `await client.jobs.get(jobId)` — has

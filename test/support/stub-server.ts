@@ -208,6 +208,14 @@ export interface ServerState {
   /** The raw `User-Agent` header value of the most recent request, or
    * `null` if that request carried none. */
   lastUserAgentHeader: string | null;
+  /** `X-Comfy-Project-ID` of the most recent request, or `null` if absent. */
+  lastProjectIdHeader: string | null;
+  /** `X-Comfy-Project-ID` (or `null`) of every request, in arrival order. */
+  projectIdHeaders: { method: string; path: string; value: string | null }[];
+  /** When set, every `/projects` route answers with this error envelope. */
+  projectsError: { status: number; code: string; message: string } | null;
+  /** Method, raw path and parsed JSON body of the most recent `/projects` request. */
+  lastProjectsRequest: { method: string; path: string; body: unknown } | null;
 }
 
 function defaultState(): ServerState {
@@ -270,6 +278,10 @@ function defaultState(): ServerState {
     idempotency: new Map(),
     lastAuthorizationHeader: null,
     lastUserAgentHeader: null,
+    lastProjectIdHeader: null,
+    projectIdHeaders: [],
+    projectsError: null,
+    lastProjectsRequest: null,
   };
 }
 
@@ -401,10 +413,21 @@ export class StubServer {
     const state = this.state;
     state.lastAuthorizationHeader = (req.headers.authorization as string | undefined) ?? null;
     state.lastUserAgentHeader = (req.headers["user-agent"] as string | undefined) ?? null;
+    state.lastProjectIdHeader = (req.headers["x-comfy-project-id"] as string | undefined) ?? null;
+    state.projectIdHeaders.push({
+      method: req.method ?? "",
+      path,
+      value: state.lastProjectIdHeader,
+    });
 
     if (!this.authOk(req)) {
       await readBody(req);
       sendError(res, 401, "unauthorized", "no key");
+      return;
+    }
+
+    if (path === "/api/v2/projects" || path.startsWith("/api/v2/projects/")) {
+      await this.serveProjects(req, res, path);
       return;
     }
 
@@ -711,6 +734,57 @@ export class StubServer {
       return;
     }
     sendJson(res, 201, assetJson("asset_uploaded_01", state.serverHash, true, body.length));
+  }
+
+  private async serveProjects(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+  ): Promise<void> {
+    const state = this.state;
+    const raw = (await readBody(req)).toString("utf-8");
+    const body: unknown = raw ? JSON.parse(raw) : null;
+    // `path` is still percent-encoded, so a test can assert on the escaping.
+    state.lastProjectsRequest = { method: req.method ?? "", path, body };
+    if (state.projectsError) {
+      const { status, code, message } = state.projectsError;
+      sendError(res, status, code, message);
+      return;
+    }
+    const segments = path.split("/").slice(4).map(decodeURIComponent);
+    const [projectId, sub, userId] = segments;
+    if (segments.length === 0 && req.method === "GET") {
+      sendJson(res, 200, {
+        projects: [{ id: "p-1", name: "Alpha", description: null, extra_field: 1 }],
+        quota: { max_active: 5, active: 1, can_create: true },
+        projects_in_use: 1,
+      });
+      return;
+    }
+    if (segments.length === 0 && req.method === "POST") {
+      sendJson(res, 201, { id: "p-new", ...(body as object), created_at: "2026-12-01T00:00:00Z" });
+      return;
+    }
+    if (segments.length === 1 && req.method === "GET") {
+      sendJson(res, 200, { id: projectId, name: "Alpha" });
+      return;
+    }
+    if (segments.length === 2 && sub === "members" && req.method === "GET") {
+      sendJson(res, 200, {
+        members: [{ user_id: "u-1", role: "project_admin", email: "a@example.invalid" }],
+      });
+      return;
+    }
+    if (segments.length === 3 && sub === "members" && req.method === "PUT") {
+      sendJson(res, 200, { user_id: userId, role: (body as { role?: string }).role });
+      return;
+    }
+    if (segments.length === 3 && sub === "members" && req.method === "DELETE") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    sendError(res, 404, "not_found");
   }
 
   private async postFromHash(req: IncomingMessage, res: ServerResponse): Promise<void> {

@@ -271,6 +271,9 @@ const BY_CODE: Record<string, ComfyErrorClass> = {
   // expired credential.
   credential_expired: Unauthorized,
   forbidden: Forbidden,
+  projects_not_available: Forbidden,
+  permission_denied: Forbidden,
+  project_frozen: Forbidden,
 };
 
 /** Translate a protocol `ApiError` into the idiomatic SDK exception. */
@@ -285,7 +288,11 @@ export function toSdkError(exc: ApiError): ComfyError {
   }
   // Own-property lookup: the code is server-controlled (see low/errors.ts).
   const cls = Object.hasOwn(BY_CODE, exc.code) ? BY_CODE[exc.code] : ComfyError;
-  return new cls(exc.message, {
+  const message =
+    exc.code === "projects_not_available"
+      ? "Projects is not enabled for this workspace"
+      : exc.message;
+  return new cls(message, {
     code: exc.code,
     httpStatus: exc.httpStatus,
     details: exc.details,

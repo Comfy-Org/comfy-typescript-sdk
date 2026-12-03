@@ -82,6 +82,14 @@ export {
   type RetryOptions,
 } from "./retry.js";
 export { Asset, AssetFactory } from "./assets.js";
+export {
+  Projects,
+  type Project,
+  type ProjectCallOptions,
+  type ProjectList,
+  type ProjectMember,
+  type ProjectMemberList,
+} from "./projects.js";
 export { Workflow, WorkflowFactory, type WorkflowGraph } from "./workflows.js";
 export { Job, JobFactory, type JobSummary } from "./jobs.js";
 export { Output } from "./outputs.js";

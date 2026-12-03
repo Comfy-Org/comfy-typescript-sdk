@@ -17,6 +17,20 @@ Fixed / Security. Internal-only changes (refactors, tests, CI) do not need an
 entry. See CONTRIBUTING.md.
 -->
 
+### Added
+
+- **Comfy Cloud projects (preview, for workspaces with Projects enabled).**
+  `new Comfy({ projectId })` sets a default project, and `submit()`, `run()`
+  and the `client.assets.from*` constructors take a per-call `projectId` that
+  wins over it. The id is sent as `X-Comfy-Project-ID` to the client's own
+  deployment only, never to another host, and is checked locally (1 to 128
+  visible ASCII characters) before any request. With no project set, requests
+  are unchanged. `client.projects` lists, creates and reads projects and
+  manages their members (`list`, `create`, `get`, `listMembers`, `setMember`,
+  `removeMember`). A workspace without Projects raises `Forbidden` with code
+  `projects_not_available`; `permission_denied` and `project_frozen` raise
+  `Forbidden` too.
+
 ### Changed
 
 - **The queue's status, submit and cancel reads are bounded.**

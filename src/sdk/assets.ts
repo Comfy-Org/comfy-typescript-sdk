@@ -14,7 +14,7 @@
 
 import { basename, extname } from "node:path";
 
-import type { Asset as LowAsset, ComfyLow } from "../low/index.js";
+import { normalizeProjectId, type Asset as LowAsset, type ComfyLow } from "../low/index.js";
 import { ASSET_HANDLE, assetReference, newIdempotencyKey } from "./core.js";
 import { translate } from "./exceptions.js";
 import { hashBytes, hashFile } from "./hashing.js";
@@ -122,6 +122,7 @@ export class Asset {
 
   private readonly low: ComfyLow;
   private readonly source: Source;
+  private readonly projectId?: string;
   private readonly idempotencyKey = newIdempotencyKey();
   private hashValue?: string;
   private idValue?: string;
@@ -129,9 +130,10 @@ export class Asset {
   private jobIdValue?: string;
   private expiresAtValue?: string;
 
-  constructor(low: ComfyLow, source: Source) {
+  constructor(low: ComfyLow, source: Source, options: { projectId?: string } = {}) {
     this.low = low;
     this.source = source;
+    this.projectId = normalizeProjectId(options.projectId);
   }
 
   /** The asset UUID, or `undefined` while this handle is still uncommitted. */
@@ -183,18 +185,30 @@ export class Asset {
     this.expiresAtValue = asset.expires_at ?? undefined;
   }
 
-  /** Force the hash/dedup/upload now; return the asset UUID. */
+  /**
+   * Force the hash/dedup/upload now; return the asset UUID. Uploads into the
+   * handle's own `projectId` when it has one, else the client's default.
+   */
   async commit(signal?: AbortSignal): Promise<string> {
+    return this.commitInto(this.projectId, signal);
+  }
+
+  private async commitInto(projectId: string | undefined, signal?: AbortSignal): Promise<string> {
     if (this.idValue !== undefined) return this.idValue;
     const digest = await this.hash();
     const asset = await translate(async () => {
-      if (await this.low.headAssetByHash(digest, { signal })) {
-        return this.low.assetFromHash(digest, { filePath: this.source.filePath, signal });
+      if (await this.low.headAssetByHash(digest, { projectId, signal })) {
+        return this.low.assetFromHash(digest, {
+          filePath: this.source.filePath,
+          projectId,
+          signal,
+        });
       }
       const blob = await this.source.opener();
       return this.low.postAssets(blob, this.source.contentType, this.source.filePath, {
         expectedHash: digest,
         idempotencyKey: this.idempotencyKey,
+        projectId,
         signal,
       });
     });
@@ -202,9 +216,14 @@ export class Asset {
     return this.idValue!;
   }
 
-  /** The `core/ASSET` object (commits first if needed). */
-  async asReference(signal?: AbortSignal) {
-    await this.commit(signal);
+  /**
+   * The `core/ASSET` object (commits first if needed). An uncommitted handle
+   * with no `projectId` of its own uploads into `options.projectId` — the
+   * project of the job being submitted. A handle that is already committed is
+   * not uploaded again.
+   */
+  async asReference(signal?: AbortSignal, options: { projectId?: string } = {}) {
+    await this.commitInto(this.projectId ?? normalizeProjectId(options.projectId), signal);
     return assetReference(this.idValue!, { hash: this.hashValue, filePath: this.source.filePath });
   }
 
@@ -262,16 +281,19 @@ export class AssetFactory {
    * that stays lazy end to end: nothing is read, hashed, or uploaded until
    * the asset is actually used.
    */
-  fromFile(path: string): Asset {
-    return new Asset(this.low, fileSource(path));
+  fromFile(path: string, options: { projectId?: string } = {}): Asset {
+    return new Asset(this.low, fileSource(path), options);
   }
 
   /**
    * A handle to bytes already in memory. Supply `filename`/`contentType` when
    * the server should see something more specific than the defaults.
    */
-  fromBytes(data: Uint8Array, options: { filename?: string; contentType?: string } = {}): Asset {
-    return new Asset(this.low, bytesSource(data, options.filename, options.contentType));
+  fromBytes(
+    data: Uint8Array,
+    options: { filename?: string; contentType?: string; projectId?: string } = {},
+  ): Asset {
+    return new Asset(this.low, bytesSource(data, options.filename, options.contentType), options);
   }
 
   /**
@@ -281,10 +303,11 @@ export class AssetFactory {
    */
   async fromStream(
     stream: ReadableStream<Uint8Array> | NodeJS.ReadableStream,
-    options: { filename?: string; contentType?: string } = {},
+    options: { filename?: string; contentType?: string; projectId?: string } = {},
   ): Promise<Asset> {
+    normalizeProjectId(options.projectId); // fail before buffering the stream
     const data = await bufferStream(stream);
-    return new Asset(this.low, bytesSource(data, options.filename, options.contentType));
+    return new Asset(this.low, bytesSource(data, options.filename, options.contentType), options);
   }
 
   /**
@@ -295,7 +318,11 @@ export class AssetFactory {
    * imposed on the body transfer; pass `signal` to cancel it. A non-2xx
    * response throws a plain `Error` containing the HTTP status.
    */
-  async fromUrl(url: string, options: { signal?: AbortSignal } = {}): Promise<Asset> {
+  async fromUrl(
+    url: string,
+    options: { signal?: AbortSignal; projectId?: string } = {},
+  ): Promise<Asset> {
+    normalizeProjectId(options.projectId); // fail before downloading
     // Normalized because low.request recognizes an absolute URL by a
     // case-sensitive "http" prefix; an uppercase scheme would otherwise be
     // joined to baseUrl and fetched from the wrong host.
@@ -311,7 +338,7 @@ export class AssetFactory {
     const data = new Uint8Array(await response.arrayBuffer());
     const filename = basename(target.pathname) || "download.bin";
     const contentType = response.headers.get("Content-Type")?.split(";")[0] || undefined;
-    return new Asset(this.low, bytesSource(data, filename, contentType));
+    return new Asset(this.low, bytesSource(data, filename, contentType), options);
   }
 
   /** Rehydrate an already-committed asset by UUID. */
