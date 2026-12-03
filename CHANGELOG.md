@@ -29,8 +29,8 @@ entry. See CONTRIBUTING.md.
   unchanged. `client.projects` lists, creates (sending only `name` and
   `description`) and reads projects and manages their members (`list`,
   `create`, `get`, `listMembers`, `setMember`, `removeMember`). A workspace without Projects raises `Forbidden` with code
-  `projects_not_available`; `permission_denied` and `project_frozen` raise
-  `Forbidden` too.
+  `projects_not_available`. `permission_denied` and `project_frozen` now raise
+  `Forbidden` on every route, not only on `client.projects`.
 
 ### Changed
 

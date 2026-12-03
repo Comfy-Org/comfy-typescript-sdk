@@ -1089,7 +1089,8 @@ it. It must be 1 to 128 visible ASCII characters, or the SDK throws a
 `TypeError` before sending anything; a project or user id of `.` or `..` is
 rejected the same way. A workflow's uncommitted assets upload
 into the project of the `submit()`/`run()` that uses them, unless the handle
-names its own; a handle that is already uploaded is not uploaded again.
+names its own. A handle that was already committed keeps the asset from its
+first project and is not uploaded again into another one.
 Job reads, cancels and logs find the job in the project it was created in.
 `create()` sends only `name` and `description`. `Project` and
 `ProjectMember` keep any field the server adds, and roles are plain strings
