@@ -64,6 +64,33 @@ function noOpener(): Promise<Blob> {
   throw new Error("this asset is already committed; nothing to upload");
 }
 
+interface InFlightCommit {
+  project: string | null;
+  promise: Promise<string>;
+  controller: AbortController;
+  waiters: number;
+}
+
+/** `promise`, or `signal`'s reason once it aborts first; `promise` keeps running. */
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 function fileSource(path: string): Source {
   const name = basename(path);
   return {
@@ -125,8 +152,8 @@ export class Asset {
   private readonly source: Source;
   private readonly projectId?: string;
   private readonly idempotencyKey = newIdempotencyKey();
-  /** In-flight commit, shared by concurrent callers; cleared once it settles. */
-  private committing?: Promise<string>;
+  /** In-flight commit, shared by concurrent callers into the same project. */
+  private committing?: InFlightCommit;
   /**
    * Project of the first `POST /assets`. `idempotencyKey` is fixed per handle
    * and only that call sends it, so a retry must not upload into another
@@ -207,14 +234,42 @@ export class Asset {
     projectId: string | null | undefined,
     signal?: AbortSignal,
   ): Promise<string> {
-    if (this.idValue !== undefined) return this.idValue;
-    if (this.committing !== undefined) return this.committing;
     const project = projectId === undefined ? (this.low.projectId ?? null) : projectId;
-    this.committing = this.upload(project, signal);
+    for (;;) {
+      if (this.idValue !== undefined) return this.idValue;
+      const inFlight = this.committing;
+      if (inFlight === undefined) break;
+      if (inFlight.project === project) return this.join(inFlight, signal);
+      // Another project's commit: let it settle, then act as a later commit would.
+      await raceAbort(
+        inFlight.promise.catch(() => undefined),
+        signal,
+      );
+    }
+    // The shared upload has its own signal, aborted only once every caller
+    // waiting on it has aborted, so one caller cannot cancel another's.
+    const controller = new AbortController();
+    const inFlight: InFlightCommit = {
+      project,
+      controller,
+      waiters: 0,
+      promise: this.upload(project, controller.signal),
+    };
+    this.committing = inFlight;
+    const clear = () => {
+      if (this.committing === inFlight) this.committing = undefined;
+    };
+    inFlight.promise.then(clear, clear);
+    return this.join(inFlight, signal);
+  }
+
+  private async join(inFlight: InFlightCommit, signal?: AbortSignal): Promise<string> {
+    inFlight.waiters += 1;
     try {
-      return await this.committing;
+      return await raceAbort(inFlight.promise, signal);
     } finally {
-      this.committing = undefined;
+      inFlight.waiters -= 1;
+      if (inFlight.waiters === 0) inFlight.controller.abort(signal?.reason);
     }
   }
 
@@ -223,8 +278,8 @@ export class Asset {
     const asset = await translate(async () => {
       const existing = await this.existing(digest, project, signal);
       if (existing !== undefined) return existing;
-      this.pinUploadProject(project);
       const blob = await this.source.opener();
+      this.pinUploadProject(project);
       return this.low.postAssets(blob, this.source.contentType, this.source.filePath, {
         expectedHash: digest,
         idempotencyKey: this.idempotencyKey,

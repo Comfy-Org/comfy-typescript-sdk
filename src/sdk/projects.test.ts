@@ -1,3 +1,7 @@
+import { mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { StubServer } from "../../test/support/stub-server.js";
@@ -164,6 +168,77 @@ describe("projects", () => {
         path: "/api/v2/assets",
         value: "p-b",
       });
+    });
+
+    it("does not share an in-flight commit with a submit into another project", async () => {
+      const client = new Comfy();
+      const asset = client.assets.fromBytes(new Uint8Array([12]));
+      server.state.rejectHashMismatch = true;
+      const [a, b] = await Promise.allSettled([
+        asset.asReference(undefined, { projectId: "p-a" }),
+        asset.asReference(undefined, { projectId: "p-b" }),
+      ]);
+      expect(a).toMatchObject({ status: "rejected", reason: { code: "hash_mismatch" } });
+      // B waited for A to settle, then ran its own lookup; the miss hit the pin.
+      expect(b).toMatchObject({ status: "rejected", reason: { code: "asset_project_mismatch" } });
+      expect(server.state.projectIdHeaders.map((r) => `${r.path} ${r.value}`)).toEqual([
+        "/api/v2/assets/from-hash p-a",
+        "/api/v2/assets p-a",
+        "/api/v2/assets/from-hash p-b",
+      ]);
+    });
+
+    it("lets one caller of a shared commit abort without cancelling the other", async () => {
+      let releaseUpload!: () => void;
+      const gate = new Promise<void>((resolve) => (releaseUpload = resolve));
+      const gated: typeof fetch = async (input, init) => {
+        if (init?.method === "POST" && String(input).endsWith("/api/v2/assets")) await gate;
+        return fetch(input, init);
+      };
+      const client = new Comfy({ fetch: gated, projectId: "p-a" });
+      const asset = client.assets.fromBytes(new Uint8Array([13]));
+      const first = new AbortController();
+      const one = asset.commit(first.signal);
+      const two = asset.commit();
+      await vi.waitFor(() => expect(server.state.fromHashCount).toBe(1));
+      first.abort();
+      await expect(one).rejects.toMatchObject({ name: "AbortError" });
+      releaseUpload();
+      await expect(two).resolves.toBe("asset_uploaded_01");
+      expect(server.state.uploadCount).toBe(1);
+    });
+
+    it("does not pin the handle when the source fails to open", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "comfy-sdk-"));
+      try {
+        const path = join(dir, "photo.png");
+        await writeFile(path, new Uint8Array([14]));
+        const client = new Comfy();
+        const asset = client.assets.fromFile(path);
+        await asset.hash();
+        await unlink(path);
+        await expect(asset.asReference(undefined, { projectId: "p-a" })).rejects.toThrow();
+        await writeFile(path, new Uint8Array([14]));
+        await expect(asset.asReference(undefined, { projectId: "p-b" })).resolves.toBeDefined();
+        expect(server.state.projectIdHeaders.map((r) => `${r.path} ${r.value}`)).toEqual([
+          "/api/v2/assets/from-hash p-a",
+          "/api/v2/assets/from-hash p-b",
+          "/api/v2/assets p-b",
+        ]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("takes a dedup hit into another project after a failed upload", async () => {
+      const client = new Comfy();
+      const asset = client.assets.fromBytes(new Uint8Array([15]));
+      server.state.rejectHashMismatch = true;
+      await expect(asset.asReference(undefined, { projectId: "p-a" })).rejects.toThrow();
+      server.state.rejectHashMismatch = false;
+      server.state.knownHashes.add(await asset.hash());
+      await expect(asset.asReference(undefined, { projectId: "p-b" })).resolves.toBeDefined();
+      expect(server.state.uploadCount).toBe(1);
     });
 
     it("refuses a redirect on a project-scoped call instead of following it", async () => {
