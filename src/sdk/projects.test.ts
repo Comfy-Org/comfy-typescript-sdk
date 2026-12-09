@@ -258,6 +258,40 @@ describe("projects", () => {
       expect(server.state.uploadCount).toBe(1);
     });
 
+    it("starts a fresh commit instead of joining one every caller abandoned", async () => {
+      let releaseUpload!: () => void;
+      const gate = new Promise<void>((resolve) => (releaseUpload = resolve));
+      const gated: typeof fetch = async (input, init) => {
+        if (init?.method === "POST" && String(input).endsWith("/api/v2/assets")) {
+          await gate;
+          init.signal?.throwIfAborted();
+        }
+        return fetch(input, init);
+      };
+      const client = new Comfy({ fetch: gated, projectId: "p-a" });
+      const asset = client.assets.fromBytes(new Uint8Array([17]));
+      const first = new AbortController();
+      const one = asset.commit(first.signal);
+      await vi.waitFor(() => expect(server.state.fromHashCount).toBe(1));
+      first.abort();
+      await expect(one).rejects.toMatchObject({ name: "AbortError" });
+      const two = asset.commit();
+      releaseUpload();
+      await expect(two).resolves.toBe("asset_uploaded_01");
+      expect(server.state.fromHashCount).toBe(2);
+      expect(server.state.uploadCount).toBe(1);
+    });
+
+    it("uploads when HEAD finds the bytes but from-hash no longer does", async () => {
+      const client = new Comfy();
+      const asset = client.assets.fromBytes(new Uint8Array([18]));
+      server.state.knownHashes.add(await asset.hash());
+      server.state.fromHashError = { status: 404, code: "blob_not_found", message: "gone" };
+      await expect(asset.commit()).resolves.toBe("asset_uploaded_01");
+      expect(server.state.headCount).toBe(1);
+      expect(server.state.uploadCount).toBe(1);
+    });
+
     it("refuses a redirect on a project-scoped call instead of following it", async () => {
       const other = new StubServer();
       await other.start();
@@ -281,19 +315,26 @@ describe("projects", () => {
       ]);
     });
 
-    it("lets the handle's own projectId win over the call's and the client default", async () => {
+    it("refuses a handle whose own projectId differs from the job's project", async () => {
       const client = new Comfy({ projectId: "p-default" });
+      const asset = client.assets.fromBytes(new Uint8Array([7]), { projectId: "p-asset" });
       const wf = client.workflows.fromJson({ "1": { inputs: {} } });
-      wf.setInput(
-        "1",
-        "image",
-        client.assets.fromBytes(new Uint8Array([7]), { projectId: "p-asset" }),
-      );
-      await client.submit(wf, { projectId: "p-call" });
+      wf.setInput("1", "image", asset);
+      await expect(client.submit(wf, { projectId: "p-call" })).rejects.toMatchObject({
+        code: "asset_project_mismatch",
+      });
+      await expect(client.submit(wf)).rejects.toMatchObject({ code: "asset_project_mismatch" });
+      expect(server.state.projectIdHeaders).toEqual([]);
+      // Committed through its own project, it is still refused in another job.
+      await asset.commit();
+      await expect(client.submit(wf, { projectId: "p-call" })).rejects.toMatchObject({
+        code: "asset_project_mismatch",
+      });
+      await client.submit(wf, { projectId: "p-asset" });
       expect(server.state.projectIdHeaders.map((r) => `${r.path} ${r.value}`)).toEqual([
         "/api/v2/assets/from-hash p-asset",
         "/api/v2/assets p-asset",
-        "/api/v2/jobs p-call",
+        "/api/v2/jobs p-asset",
       ]);
     });
 
@@ -481,6 +522,12 @@ describe("projects", () => {
       await expect(client.projects.removeMember(dot, "u-1")).rejects.toThrow(TypeError);
       await expect(client.projects.removeMember("p-1", dot)).rejects.toThrow(TypeError);
       expect(server.state.lastProjectsRequest).toBeNull();
+    });
+
+    it("removeMember() accepts a 200 as well as a 204", async () => {
+      const ok200: typeof fetch = async () => new Response(null, { status: 200 });
+      const low = new ComfyLow(server.baseUrl, "k", { fetch: ok200 });
+      await expect(low.removeProjectMember("p-1", "u-1")).resolves.toBeUndefined();
     });
 
     it("rejects an empty project or user id locally", async () => {

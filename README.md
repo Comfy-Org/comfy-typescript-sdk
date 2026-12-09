@@ -1083,8 +1083,10 @@ await client.projects.removeMember(project.id, "user-id");
 ```
 
 The id travels as the `X-Comfy-Project-ID` header, sent to the client's own
-API origin on job submission and asset uploads only (with a project set, an
-upload's dedup check is `POST /assets/from-hash`, not `HEAD /assets/by-hash`).
+API origin on job submission and asset uploads only. With a project set, an
+upload's dedup check is `POST /assets/from-hash`, not `HEAD /assets/by-hash`,
+and only its `blob_not_found` answer leads to an upload; any other refusal,
+including a 404 with another code, is raised as is.
 When the header is sent, a redirect on that call is refused rather than
 followed, so the header never reaches another host; calls without a project
 follow redirects as before. Job reads, cancels, logs, downloads and the
@@ -1093,10 +1095,12 @@ characters, or the SDK throws a `TypeError` before sending anything. A
 `client.projects` call also rejects `.` or `..` as a project or user id, since
 they would change the request path; as a header value they are sent as is.
 
-A workflow's uncommitted assets upload into the project of the
-`submit()`/`run()` that uses them, unless the handle names its own; otherwise
-the submitting client's default applies, and with none, the workspace's
-default project (not the default of the client that made the handle). A
+A workflow's assets are placed in the project of the `submit()`/`run()` that
+uses them: its `projectId`, else the submitting client's default, else the
+workspace's default project (not the default of the client that made the
+handle). A job reads assets only from its own project, so a handle's own
+`projectId` must match the job's project, or the submit throws a `ComfyError`
+with code `asset_project_mismatch` before any request. A
 handle belongs to one project: the one it was committed into, or first tried
 to upload into. Using it in a job in a different project throws a
 `ComfyError` with code `asset_project_mismatch` before any request, including

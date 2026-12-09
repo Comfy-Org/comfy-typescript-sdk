@@ -780,7 +780,7 @@ export class ComfyLow {
 
   /** `GET /api/v2/projects/{project_id}`. */
   async getProject(projectId: string, options: { signal?: AbortSignal } = {}): Promise<Project> {
-    const path = `/${pathSegment(projectId, "projectId")}`;
+    const path = `/${pathSegment(projectId, "projectId", "project")}`;
     const response = await this.projectsRequest("GET", path, { signal: options.signal });
     return this.parseOrRaise<Project>(response, [200]);
   }
@@ -790,7 +790,7 @@ export class ComfyLow {
     projectId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<ProjectMemberList> {
-    const path = `/${pathSegment(projectId, "projectId")}/members`;
+    const path = `/${pathSegment(projectId, "projectId", "project")}/members`;
     const response = await this.projectsRequest("GET", path, { signal: options.signal });
     return this.parseOrRaise<ProjectMemberList>(response, [200]);
   }
@@ -818,7 +818,7 @@ export class ComfyLow {
     const response = await this.projectsRequest("DELETE", memberPath(projectId, userId), {
       signal: options.signal,
     });
-    await this.parseOrRaise<void>(response, [204]);
+    await this.parseOrRaise<void>(response, [200, 204]);
   }
 }
 
@@ -830,7 +830,8 @@ function requireNonEmpty(value: unknown, name: string): string {
 }
 
 function memberPath(projectId: string, userId: string): string {
-  return `/${pathSegment(projectId, "projectId")}/members/${pathSegment(userId, "userId")}`;
+  const project = pathSegment(projectId, "projectId", "project");
+  return `/${project}/members/${pathSegment(userId, "userId", "user")}`;
 }
 
 // The exact set of operationIds the transport must cover; the spec-coverage

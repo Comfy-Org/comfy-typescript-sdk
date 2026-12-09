@@ -64,6 +64,16 @@ function noOpener(): Promise<Blob> {
   throw new Error("this asset is already committed; nothing to upload");
 }
 
+function projectMismatch(belongs: string | null, used: string | null): ComfyError {
+  const name = (p: string | null) =>
+    p === null ? "the workspace's default project" : `project ${JSON.stringify(p)}`;
+  return new ComfyError(
+    `this asset handle belongs to ${name(belongs)} and cannot be used in` +
+      ` ${name(used)}; create a new handle for that project`,
+    { code: "asset_project_mismatch" },
+  );
+}
+
 interface InFlightCommit {
   project: string | null;
   promise: Promise<string>;
@@ -247,8 +257,11 @@ export class Asset {
       if (this.idValue !== undefined) return this.idValue;
       const inFlight = this.committing;
       if (inFlight === undefined) break;
-      if (inFlight.project === project) return this.join(inFlight, signal);
-      // Another project's commit: let it settle, then act as a later commit would.
+      if (inFlight.project === project && !inFlight.controller.signal.aborted) {
+        return this.join(inFlight, signal);
+      }
+      // Another project's commit, or one every caller abandoned: let it
+      // settle, then act as a later commit would.
       await raceAbort(
         inFlight.promise.catch(() => undefined),
         signal,
@@ -302,14 +315,7 @@ export class Asset {
 
   private checkProject(project: string | null): void {
     const bound = this.boundProject;
-    if (bound === undefined || bound.value === project) return;
-    const name = (p: string | null) =>
-      p === null ? "the workspace's default project" : `project ${JSON.stringify(p)}`;
-    throw new ComfyError(
-      `this asset handle belongs to ${name(bound.value)} and cannot be used in` +
-        ` ${name(project)}; create a new handle for that project`,
-      { code: "asset_project_mismatch" },
-    );
+    if (bound !== undefined && bound.value !== project) throw projectMismatch(bound.value, project);
   }
 
   /** The asset minted over bytes the server already has, or `undefined`. */
@@ -321,10 +327,11 @@ export class Asset {
     const filePath = this.source.filePath;
     if (project === null) {
       if (!(await this.low.headAssetByHash(digest, { projectId: null, signal }))) return undefined;
-      return this.low.assetFromHash(digest, { filePath, projectId: null, signal });
     }
-    // HEAD answers a project refusal with no body (a 404 reads as "absent", a
-    // 403 loses its code); from-hash refusals carry their code.
+    // With a project, from-hash replaces HEAD: HEAD answers a project refusal
+    // with no body (a 404 reads as "absent", a 403 loses its code). Only
+    // `blob_not_found` means "upload"; without a project it covers bytes
+    // evicted between HEAD and from-hash.
     try {
       return await this.low.assetFromHash(digest, { filePath, projectId: project, signal });
     } catch (exc) {
@@ -337,14 +344,21 @@ export class Asset {
    * The `core/ASSET` object (commits first if needed). With
    * `options.projectId` — the project of the job being submitted (`null`: the
    * workspace's default project) — the handle is placed in that project: an
-   * uncommitted handle with no `projectId` of its own uploads there, and a
-   * handle that belongs to another project throws `asset_project_mismatch`.
-   * Without it, this is a plain read.
+   * uncommitted handle uploads there, and a handle whose own `projectId` or
+   * binding names another project throws `asset_project_mismatch`, since a
+   * job reads assets only from its own project. Without it, this is a plain
+   * read.
    */
   async asReference(signal?: AbortSignal, options: { projectId?: string | null } = {}) {
     const callProject = options.projectId === null ? null : normalizeProjectId(options.projectId);
-    const placing = callProject !== undefined;
-    const id = await this.commitInto(this.projectId ?? callProject, signal, placing);
+    if (callProject === undefined) {
+      const id = await this.commitInto(this.projectId, signal, false);
+      return assetReference(id, { hash: this.hashValue, filePath: this.source.filePath });
+    }
+    if (this.projectId !== undefined && this.projectId !== callProject) {
+      throw projectMismatch(this.projectId, callProject);
+    }
+    const id = await this.commitInto(callProject, signal, true);
     return assetReference(id, { hash: this.hashValue, filePath: this.source.filePath });
   }
 
