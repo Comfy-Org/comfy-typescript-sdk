@@ -1097,16 +1097,14 @@ A workflow's uncommitted assets upload into the project of the
 `submit()`/`run()` that uses them, unless the handle names its own; otherwise
 the submitting client's default applies, and with none, the workspace's
 default project (not the default of the client that made the handle). A
-handle that was already committed keeps the asset from its first project and
-is not uploaded again into another one, so use a separate handle per project
-when each project needs its own copy. Concurrent commits of one handle into
-the same project share one upload, and each caller's `signal` cancels only
-its own wait (the upload stops once every caller has aborted). A commit into
-a different project waits for the one in flight to settle, then runs as a
-later commit would. Once a handle has sent an upload into one project, a
-commit into another still runs the dedup lookup there first: a hit succeeds
-(no upload, so the handle's `Idempotency-Key` is not sent), and a miss throws
-a `ComfyError` with code `asset_project_mismatch` instead of uploading.
+handle belongs to one project: the one it was committed into, or first tried
+to upload into. Using it in a job in a different project throws a
+`ComfyError` with code `asset_project_mismatch` before any request, including
+after a concurrent commit into another project has succeeded, so use one
+handle per project. Plain reads of a committed handle (`commit()`,
+`asReference()`, `getDownloadUrl()`) never throw it. Concurrent commits of one
+handle into the same project share one upload, and each caller's `signal`
+cancels only its own wait (the upload stops once every caller has aborted).
 Job reads, cancels and logs find the job in the project it was created in.
 `create()` sends only `name` and `description`; an empty name or member
 role throws a `ComfyError` (code `project_name_invalid` or `role_invalid`)

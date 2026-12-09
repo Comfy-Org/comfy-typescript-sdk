@@ -33,7 +33,9 @@ entry. See CONTRIBUTING.md.
   `create`, `get`, `listMembers`, `setMember`, `removeMember`). A workspace without Projects raises `Forbidden` with code
   `projects_not_available`. `permission_denied` and `project_frozen` now raise
   `Forbidden` on every route, not only on `client.projects`. Concurrent
-  commits of one asset handle now share a single upload.
+  commits of one asset handle now share a single upload. An asset handle
+  belongs to one project; using it in a job in another project throws a
+  `ComfyError` with code `asset_project_mismatch`.
 
 ### Changed
 

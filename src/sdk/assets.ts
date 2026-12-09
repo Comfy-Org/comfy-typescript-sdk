@@ -155,11 +155,11 @@ export class Asset {
   /** In-flight commit, shared by concurrent callers into the same project. */
   private committing?: InFlightCommit;
   /**
-   * Project of the first `POST /assets`. `idempotencyKey` is fixed per handle
-   * and only that call sends it, so a retry must not upload into another
-   * project.
+   * The project this handle belongs to: set when it commits, or right before
+   * its first `POST /assets` (which sends the fixed `idempotencyKey`). The
+   * asset and the key belong to that project only.
    */
-  private uploadProject?: { value: string | null };
+  private boundProject?: { value: string | null };
   private hashValue?: string;
   private idValue?: string;
   private createdNewValue: boolean | null = null;
@@ -226,16 +226,24 @@ export class Asset {
    * handle's own `projectId` when it has one, else the client's default.
    */
   async commit(signal?: AbortSignal): Promise<string> {
-    return this.commitInto(this.projectId, signal);
+    return this.commitInto(this.projectId, signal, false);
   }
 
-  /** `projectId`: `undefined` uses this handle's client default; `null` means no project. */
+  /**
+   * `projectId`: `undefined` uses this handle's client default; `null` means
+   * no project. `placing`: a job is being created in that project, so a handle
+   * that belongs to another project is refused even when committed; a plain
+   * read of a committed handle just returns its id.
+   */
   private async commitInto(
     projectId: string | null | undefined,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    placing: boolean,
   ): Promise<string> {
     const project = projectId === undefined ? (this.low.projectId ?? null) : projectId;
     for (;;) {
+      if (this.idValue !== undefined && !placing) return this.idValue;
+      this.checkProject(project);
       if (this.idValue !== undefined) return this.idValue;
       const inFlight = this.committing;
       if (inFlight === undefined) break;
@@ -279,7 +287,7 @@ export class Asset {
       const existing = await this.existing(digest, project, signal);
       if (existing !== undefined) return existing;
       const blob = await this.source.opener();
-      this.pinUploadProject(project);
+      this.boundProject = { value: project };
       return this.low.postAssets(blob, this.source.contentType, this.source.filePath, {
         expectedHash: digest,
         idempotencyKey: this.idempotencyKey,
@@ -287,21 +295,19 @@ export class Asset {
         signal,
       });
     });
+    this.boundProject = { value: project };
     this.adopt(asset);
     return asset.id;
   }
 
-  private pinUploadProject(project: string | null): void {
-    if (this.uploadProject === undefined) {
-      this.uploadProject = { value: project };
-      return;
-    }
-    if (this.uploadProject.value === project) return;
+  private checkProject(project: string | null): void {
+    const bound = this.boundProject;
+    if (bound === undefined || bound.value === project) return;
     const name = (p: string | null) =>
       p === null ? "the workspace's default project" : `project ${JSON.stringify(p)}`;
     throw new ComfyError(
-      `this asset handle already tried to upload into ${name(this.uploadProject.value)} and` +
-        ` cannot upload into ${name(project)}; create a new handle for that project`,
+      `this asset handle belongs to ${name(bound.value)} and cannot be used in` +
+        ` ${name(project)}; create a new handle for that project`,
       { code: "asset_project_mismatch" },
     );
   }
@@ -328,15 +334,17 @@ export class Asset {
   }
 
   /**
-   * The `core/ASSET` object (commits first if needed). An uncommitted handle
-   * with no `projectId` of its own uploads into `options.projectId` — the
-   * project of the job being submitted (`null`: the workspace's default
-   * project, ignoring this handle's client default). A handle that is already
-   * committed is not uploaded again.
+   * The `core/ASSET` object (commits first if needed). With
+   * `options.projectId` — the project of the job being submitted (`null`: the
+   * workspace's default project) — the handle is placed in that project: an
+   * uncommitted handle with no `projectId` of its own uploads there, and a
+   * handle that belongs to another project throws `asset_project_mismatch`.
+   * Without it, this is a plain read.
    */
   async asReference(signal?: AbortSignal, options: { projectId?: string | null } = {}) {
     const callProject = options.projectId === null ? null : normalizeProjectId(options.projectId);
-    const id = await this.commitInto(this.projectId ?? callProject, signal);
+    const placing = callProject !== undefined;
+    const id = await this.commitInto(this.projectId ?? callProject, signal, placing);
     return assetReference(id, { hash: this.hashValue, filePath: this.source.filePath });
   }
 

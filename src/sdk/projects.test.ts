@@ -150,7 +150,6 @@ describe("projects", () => {
       expect(server.state.projectIdHeaders.map((r) => `${r.path} ${r.value}`)).toEqual([
         "/api/v2/assets/from-hash p-a",
         "/api/v2/assets p-a",
-        "/api/v2/assets/from-hash p-b",
         "/api/v2/assets/from-hash p-a",
         "/api/v2/assets p-a",
       ]);
@@ -179,12 +178,11 @@ describe("projects", () => {
         asset.asReference(undefined, { projectId: "p-b" }),
       ]);
       expect(a).toMatchObject({ status: "rejected", reason: { code: "hash_mismatch" } });
-      // B waited for A to settle, then ran its own lookup; the miss hit the pin.
+      // B waited for A to settle; the handle now belongs to p-a.
       expect(b).toMatchObject({ status: "rejected", reason: { code: "asset_project_mismatch" } });
       expect(server.state.projectIdHeaders.map((r) => `${r.path} ${r.value}`)).toEqual([
         "/api/v2/assets/from-hash p-a",
         "/api/v2/assets p-a",
-        "/api/v2/assets/from-hash p-b",
       ]);
     });
 
@@ -230,14 +228,33 @@ describe("projects", () => {
       }
     });
 
-    it("takes a dedup hit into another project after a failed upload", async () => {
+    it("refuses a handle committed into another project, even concurrently", async () => {
       const client = new Comfy();
       const asset = client.assets.fromBytes(new Uint8Array([15]));
-      server.state.rejectHashMismatch = true;
-      await expect(asset.asReference(undefined, { projectId: "p-a" })).rejects.toThrow();
-      server.state.rejectHashMismatch = false;
-      server.state.knownHashes.add(await asset.hash());
-      await expect(asset.asReference(undefined, { projectId: "p-b" })).resolves.toBeDefined();
+      const [a, b] = await Promise.allSettled([
+        asset.asReference(undefined, { projectId: "p-a" }),
+        asset.asReference(undefined, { projectId: "p-b" }),
+      ]);
+      expect(a.status).toBe("fulfilled");
+      expect(b).toMatchObject({ status: "rejected", reason: { code: "asset_project_mismatch" } });
+      await expect(asset.asReference(undefined, { projectId: null })).rejects.toMatchObject({
+        code: "asset_project_mismatch",
+      });
+      expect(server.state.uploadCount).toBe(1);
+      expect(server.state.projectIdHeaders.map((r) => r.value)).toEqual(["p-a", "p-a"]);
+    });
+
+    it("lets plain reads of a committed handle through in any project", async () => {
+      const client = new Comfy({ projectId: "p-default" });
+      const asset = client.assets.fromBytes(new Uint8Array([16]));
+      const id = await asset.commit();
+      const other = new Comfy({ projectId: "p-other" });
+      const wf = other.workflows.fromJson({ "1": { inputs: {} } });
+      wf.setInput("1", "image", asset);
+      await expect(other.submit(wf)).rejects.toMatchObject({ code: "asset_project_mismatch" });
+      await expect(asset.commit()).resolves.toBe(id);
+      await expect(asset.asReference()).resolves.toMatchObject({});
+      await expect(asset.getDownloadUrl()).resolves.toBeDefined();
       expect(server.state.uploadCount).toBe(1);
     });
 
