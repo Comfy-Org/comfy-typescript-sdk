@@ -393,15 +393,17 @@ export class ComfyLow {
 
   /**
    * `headers` plus `X-Comfy-Project-ID` (the per-call id, else the client
-   * default). Called only by the four project-scoped calls. With the header
+   * default; `null` means no project, with no fallback to the default).
+   * Called only by the four project-scoped calls. With the header
    * set, a redirect is refused rather than followed: fetch keeps custom
    * headers across origins and drops only `Authorization`.
    */
   private withProject(
     headers: Record<string, string>,
-    projectId: string | undefined,
+    projectId: string | null | undefined,
   ): Pick<RequestOptions, "headers" | "redirect"> {
-    const project = normalizeProjectId(projectId) ?? this.defaultProjectId;
+    const project =
+      projectId === null ? undefined : (normalizeProjectId(projectId) ?? this.defaultProjectId);
     if (project === undefined) return { headers };
     return { headers: { ...headers, [PROJECT_ID_HEADER]: project }, redirect: "error" };
   }
@@ -436,7 +438,8 @@ export class ComfyLow {
       expectedHash?: string;
       tags?: readonly string[];
       idempotencyKey?: string;
-      projectId?: string;
+      /** `undefined`: the client default; `null`: no project (no header). */
+      projectId?: string | null;
       signal?: AbortSignal;
       timeoutMs?: number | null;
     } = {},
@@ -474,7 +477,8 @@ export class ComfyLow {
     options: {
       filePath?: string;
       tags?: readonly string[];
-      projectId?: string;
+      /** `undefined`: the client default; `null`: no project (no header). */
+      projectId?: string | null;
       signal?: AbortSignal;
     } = {},
   ): Promise<Asset> {
@@ -492,7 +496,11 @@ export class ComfyLow {
   /** `HEAD /api/v2/assets/by-hash/{hash}` — existence probe. */
   async headAssetByHash(
     hash: string,
-    options: { projectId?: string; signal?: AbortSignal } = {},
+    options: {
+      /** `undefined`: the client default; `null`: no project (no header). */
+      projectId?: string | null;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<boolean> {
     const response = await this.request("HEAD", `/assets/by-hash/${encodeURIComponent(hash)}`, {
       ...this.withProject({}, options.projectId),
@@ -602,7 +610,8 @@ export class ComfyLow {
       idempotencyKey?: string;
       extraData?: PostJobsData["body"]["extra_data"];
       metadata?: JobMetadata;
-      projectId?: string;
+      /** `undefined`: the client default; `null`: no project (no header). */
+      projectId?: string | null;
       signal?: AbortSignal;
     } = {},
   ): Promise<Job> {

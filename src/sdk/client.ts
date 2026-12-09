@@ -293,7 +293,7 @@ export class Comfy {
   private async materialize(
     workflow: Workflow,
     signal?: AbortSignal,
-    projectId?: string,
+    projectId?: string | null,
   ): Promise<WorkflowGraph> {
     const handles = findAssetHandles(workflow.json);
     const refs = new Map<AssetHandleLike, AssetReference>();
@@ -345,7 +345,12 @@ export class Comfy {
   ): Promise<Job> {
     guardUiFormat(workflow);
     const projectId = normalizeProjectId(options.projectId);
-    const graph = await this.materialize(workflow, options.signal, projectId ?? this.low.projectId);
+    // `null` (workspace default) keeps a handle from another client off that client's default.
+    const graph = await this.materialize(
+      workflow,
+      options.signal,
+      projectId ?? this.low.projectId ?? null,
+    );
     const key = options.idempotencyKey ?? newIdempotencyKey();
     // A falsy apiKey (undefined or "") means "no key" — send no extra_data,
     // matching the Python SDK's behavior so the two stay in lockstep.

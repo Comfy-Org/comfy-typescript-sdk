@@ -1092,7 +1092,9 @@ it. It must be 1 to 128 visible ASCII characters, or the SDK throws a
 `TypeError` before sending anything; a project or user id of `.` or `..` is
 rejected the same way. A workflow's uncommitted assets upload
 into the project of the `submit()`/`run()` that uses them, unless the handle
-names its own; otherwise the submitting client's default applies. A handle
+names its own; otherwise the submitting client's default applies, and with
+none, the workspace's default project (not the default of the client that
+made the handle). A handle
 that was already committed keeps the asset from its first project and is not
 uploaded again into another one. Concurrent submits sharing a handle upload
 it once. Once a handle has sent an upload, it will not upload into a

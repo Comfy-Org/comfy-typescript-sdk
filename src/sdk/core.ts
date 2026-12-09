@@ -55,7 +55,10 @@ export const ASSET_HANDLE = Symbol("comfy.assetHandle");
 
 export interface AssetHandleLike {
   readonly [ASSET_HANDLE]: true;
-  asReference(signal?: AbortSignal, options?: { projectId?: string }): Promise<AssetReference>;
+  asReference(
+    signal?: AbortSignal,
+    options?: { projectId?: string | null },
+  ): Promise<AssetReference>;
 }
 
 function isAssetHandle(value: unknown): value is AssetHandleLike {

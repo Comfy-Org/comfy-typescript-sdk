@@ -132,7 +132,7 @@ export class Asset {
    * and only that call sends it, so a retry must not upload into another
    * project.
    */
-  private uploadProject?: { value: string | undefined };
+  private uploadProject?: { value: string | null };
   private hashValue?: string;
   private idValue?: string;
   private createdNewValue: boolean | null = null;
@@ -202,10 +202,14 @@ export class Asset {
     return this.commitInto(this.projectId, signal);
   }
 
-  private async commitInto(projectId: string | undefined, signal?: AbortSignal): Promise<string> {
+  /** `projectId`: `undefined` uses this handle's client default; `null` means no project. */
+  private async commitInto(
+    projectId: string | null | undefined,
+    signal?: AbortSignal,
+  ): Promise<string> {
     if (this.idValue !== undefined) return this.idValue;
     if (this.committing !== undefined) return this.committing;
-    const project = projectId ?? this.low.projectId;
+    const project = projectId === undefined ? (this.low.projectId ?? null) : projectId;
     this.committing = this.upload(project, signal);
     try {
       return await this.committing;
@@ -214,7 +218,7 @@ export class Asset {
     }
   }
 
-  private async upload(project: string | undefined, signal?: AbortSignal): Promise<string> {
+  private async upload(project: string | null, signal?: AbortSignal): Promise<string> {
     const digest = await this.hash();
     const asset = await translate(async () => {
       const existing = await this.existing(digest, project, signal);
@@ -232,14 +236,14 @@ export class Asset {
     return asset.id;
   }
 
-  private pinUploadProject(project: string | undefined): void {
+  private pinUploadProject(project: string | null): void {
     if (this.uploadProject === undefined) {
       this.uploadProject = { value: project };
       return;
     }
     if (this.uploadProject.value === project) return;
-    const name = (p: string | undefined) =>
-      p === undefined ? "the workspace's default project" : `project ${JSON.stringify(p)}`;
+    const name = (p: string | null) =>
+      p === null ? "the workspace's default project" : `project ${JSON.stringify(p)}`;
     throw new ComfyError(
       `this asset handle already tried to upload into ${name(this.uploadProject.value)} and` +
         ` cannot upload into ${name(project)}; create a new handle for that project`,
@@ -250,13 +254,13 @@ export class Asset {
   /** The asset minted over bytes the server already has, or `undefined`. */
   private async existing(
     digest: string,
-    project: string | undefined,
+    project: string | null,
     signal?: AbortSignal,
   ): Promise<LowAsset | undefined> {
     const filePath = this.source.filePath;
-    if (project === undefined) {
-      if (!(await this.low.headAssetByHash(digest, { signal }))) return undefined;
-      return this.low.assetFromHash(digest, { filePath, signal });
+    if (project === null) {
+      if (!(await this.low.headAssetByHash(digest, { projectId: null, signal }))) return undefined;
+      return this.low.assetFromHash(digest, { filePath, projectId: null, signal });
     }
     // HEAD answers a project refusal with no body (a 404 reads as "absent", a
     // 403 loses its code); from-hash refusals carry their code.
@@ -271,14 +275,13 @@ export class Asset {
   /**
    * The `core/ASSET` object (commits first if needed). An uncommitted handle
    * with no `projectId` of its own uploads into `options.projectId` — the
-   * project of the job being submitted. A handle that is already committed is
-   * not uploaded again.
+   * project of the job being submitted (`null`: the workspace's default
+   * project, ignoring this handle's client default). A handle that is already
+   * committed is not uploaded again.
    */
-  async asReference(signal?: AbortSignal, options: { projectId?: string } = {}) {
-    const id = await this.commitInto(
-      this.projectId ?? normalizeProjectId(options.projectId),
-      signal,
-    );
+  async asReference(signal?: AbortSignal, options: { projectId?: string | null } = {}) {
+    const callProject = options.projectId === null ? null : normalizeProjectId(options.projectId);
+    const id = await this.commitInto(this.projectId ?? callProject, signal);
     return assetReference(id, { hash: this.hashValue, filePath: this.source.filePath });
   }
 

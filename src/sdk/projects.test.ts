@@ -96,6 +96,28 @@ describe("projects", () => {
       ]);
     });
 
+    it("uploads a handle from a client with a default into a submit that has none", async () => {
+      const a = new Comfy({ projectId: "p-a" });
+      const b = new Comfy();
+      const wf = b.workflows.fromJson({ "1": { inputs: {} } });
+      wf.setInput("1", "image", a.assets.fromBytes(new Uint8Array([10])));
+      await b.submit(wf);
+      expect(server.state.projectIdHeaders.map((r) => `${r.method} ${r.path} ${r.value}`)).toEqual([
+        expect.stringMatching(/^HEAD \/api\/v2\/assets\/by-hash\/.+ null$/),
+        "POST /api/v2/assets null",
+        "POST /api/v2/jobs null",
+      ]);
+    });
+
+    it("commits a fresh handle into its own client's default", async () => {
+      const a = new Comfy({ projectId: "p-a" });
+      await a.assets.fromBytes(new Uint8Array([11])).commit();
+      expect(server.state.projectIdHeaders.map((r) => `${r.path} ${r.value}`)).toEqual([
+        "/api/v2/assets/from-hash p-a",
+        "/api/v2/assets p-a",
+      ]);
+    });
+
     it("uploads a handle shared by concurrent submits once", async () => {
       const client = new Comfy({ projectId: "p-default" });
       const asset = client.assets.fromBytes(new Uint8Array([5, 5]));
