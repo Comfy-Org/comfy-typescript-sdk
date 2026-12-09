@@ -216,6 +216,10 @@ export interface ServerState {
   projectsError: { status: number; code: string; message: string } | null;
   /** Method, raw path and parsed JSON body of the most recent `/projects` request. */
   lastProjectsRequest: { method: string; path: string; body: unknown } | null;
+  /** When set, `POST /assets/from-hash` answers with this error envelope. */
+  fromHashError: { status: number; code: string; message: string } | null;
+  /** When set, `POST /jobs` answers 307 to this URL. */
+  jobsRedirectTo: string | null;
 }
 
 function defaultState(): ServerState {
@@ -282,6 +286,8 @@ function defaultState(): ServerState {
     projectIdHeaders: [],
     projectsError: null,
     lastProjectsRequest: null,
+    fromHashError: null,
+    jobsRedirectTo: null,
   };
 }
 
@@ -791,6 +797,11 @@ export class StubServer {
     const state = this.state;
     state.fromHashCount += 1;
     const body = JSON.parse((await readBody(req)).toString("utf-8") || "{}") as { hash?: string };
+    if (state.fromHashError) {
+      const { status, code, message } = state.fromHashError;
+      sendError(res, status, code, message);
+      return;
+    }
     if (body.hash && state.knownHashes.has(body.hash)) {
       sendJson(res, 201, assetJson("asset_dedup_01", body.hash, false, 33));
     } else {
@@ -802,6 +813,11 @@ export class StubServer {
     const state = this.state;
     state.submitCount += 1;
     const raw = (await readBody(req)).toString("utf-8");
+    if (state.jobsRedirectTo !== null) {
+      res.writeHead(307, { Location: state.jobsRedirectTo });
+      res.end();
+      return;
+    }
     const body: Record<string, unknown> = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
     state.lastWorkflow = (body.workflow as Record<string, unknown> | undefined) ?? null;
     state.lastPostJobsBody = body;

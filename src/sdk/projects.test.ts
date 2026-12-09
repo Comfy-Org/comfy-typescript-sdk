@@ -54,8 +54,107 @@ describe("projects", () => {
       wf.setInput("1", "image", client.assets.fromBytes(new Uint8Array([1, 2, 3])));
       await client.submit(wf, { projectId: "p-call" });
       const seen = server.state.projectIdHeaders.map((r) => `${r.method} ${r.path} ${r.value}`);
-      expect(seen[0]).toMatch(/^HEAD \/api\/v2\/assets\/by-hash\/.+ p-call$/);
-      expect(seen.slice(1)).toEqual(["POST /api/v2/assets p-call", "POST /api/v2/jobs p-call"]);
+      // With a project, from-hash replaces HEAD; its blob_not_found means "upload".
+      expect(seen).toEqual([
+        "POST /api/v2/assets/from-hash p-call",
+        "POST /api/v2/assets p-call",
+        "POST /api/v2/jobs p-call",
+      ]);
+      expect(server.state.headCount).toBe(0);
+    });
+
+    it("keeps the HEAD probe when no project is in effect", async () => {
+      const client = new Comfy();
+      await client.assets.fromBytes(new Uint8Array([1, 2, 3])).commit();
+      expect(server.state.headCount).toBe(1);
+      expect(server.state.fromHashCount).toBe(0);
+      expect(server.state.uploadCount).toBe(1);
+    });
+
+    it("surfaces a from-hash refusal with its code instead of uploading", async () => {
+      server.state.fromHashError = { status: 403, code: "permission_denied", message: "no" };
+      const client = new Comfy({ projectId: "p-default" });
+      const err = await client.assets
+        .fromBytes(new Uint8Array([1]))
+        .commit()
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Forbidden);
+      expect(err).toMatchObject({ code: "permission_denied", httpStatus: 403 });
+      expect(server.state.uploadCount).toBe(0);
+    });
+
+    it("uploads a handle from another client into the submitting client's default", async () => {
+      const a = new Comfy({ projectId: "p-a" });
+      const b = new Comfy({ projectId: "p-b" });
+      const wf = b.workflows.fromJson({ "1": { inputs: {} } });
+      wf.setInput("1", "image", a.assets.fromBytes(new Uint8Array([9])));
+      await b.submit(wf);
+      expect(server.state.projectIdHeaders.map((r) => `${r.method} ${r.path} ${r.value}`)).toEqual([
+        "POST /api/v2/assets/from-hash p-b",
+        "POST /api/v2/assets p-b",
+        "POST /api/v2/jobs p-b",
+      ]);
+    });
+
+    it("uploads a handle shared by concurrent submits once", async () => {
+      const client = new Comfy({ projectId: "p-default" });
+      const asset = client.assets.fromBytes(new Uint8Array([5, 5]));
+      const wf = () => {
+        const w = client.workflows.fromJson({ "1": { inputs: {} } });
+        w.setInput("1", "image", asset);
+        return w;
+      };
+      await Promise.all([client.submit(wf()), client.submit(wf())]);
+      expect(server.state.uploadCount).toBe(1);
+      expect(submitted()).toEqual(["p-default", "p-default"]);
+    });
+
+    it("refuses to upload into another project after a failed upload", async () => {
+      const client = new Comfy();
+      const asset = client.assets.fromBytes(new Uint8Array([6]));
+      server.state.rejectHashMismatch = true;
+      await expect(asset.asReference(undefined, { projectId: "p-a" })).rejects.toThrow();
+      server.state.rejectHashMismatch = false;
+      const err = await asset.asReference(undefined, { projectId: "p-b" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err).toMatchObject({ code: "asset_project_mismatch" });
+      expect(server.state.uploadCount).toBe(1);
+      await expect(asset.asReference(undefined, { projectId: "p-a" })).resolves.toBeDefined();
+      expect(server.state.uploadCount).toBe(2);
+      expect(server.state.projectIdHeaders.map((r) => `${r.path} ${r.value}`)).toEqual([
+        "/api/v2/assets/from-hash p-a",
+        "/api/v2/assets p-a",
+        "/api/v2/assets/from-hash p-b",
+        "/api/v2/assets/from-hash p-a",
+        "/api/v2/assets p-a",
+      ]);
+    });
+
+    it("does not pin the handle when only the dedup check was refused", async () => {
+      const client = new Comfy();
+      const asset = client.assets.fromBytes(new Uint8Array([8]));
+      server.state.fromHashError = { status: 403, code: "permission_denied", message: "no" };
+      await expect(asset.asReference(undefined, { projectId: "p-a" })).rejects.toThrow(Forbidden);
+      server.state.fromHashError = null;
+      await expect(asset.asReference(undefined, { projectId: "p-b" })).resolves.toBeDefined();
+      expect(server.state.uploadCount).toBe(1);
+      expect(server.state.projectIdHeaders.at(-1)).toMatchObject({
+        path: "/api/v2/assets",
+        value: "p-b",
+      });
+    });
+
+    it("refuses a redirect on a project-scoped call instead of following it", async () => {
+      const other = new StubServer();
+      await other.start();
+      try {
+        server.state.jobsRedirectTo = `${other.baseUrl}/api/v2/jobs`;
+        const client = new Comfy({ projectId: "p-default" });
+        await expect(client.submit(client.workflows.fromJson({ "1": {} }))).rejects.toThrow();
+        expect(other.state.projectIdHeaders).toEqual([]);
+      } finally {
+        await other.stop();
+      }
     });
 
     it("sends a handle's own projectId on the from-hash path", async () => {
@@ -63,11 +162,9 @@ describe("projects", () => {
       const asset = client.assets.fromBytes(new Uint8Array([4, 5, 6]), { projectId: "p-asset" });
       server.state.knownHashes.add(await asset.hash());
       await asset.commit();
-      expect(server.state.projectIdHeaders.map((r) => [r.method, r.value])).toEqual([
-        ["HEAD", "p-asset"],
-        ["POST", "p-asset"],
+      expect(server.state.projectIdHeaders).toEqual([
+        { method: "POST", path: "/api/v2/assets/from-hash", value: "p-asset" },
       ]);
-      expect(server.state.projectIdHeaders[1].path).toBe("/api/v2/assets/from-hash");
     });
 
     it("lets the handle's own projectId win over the call's and the client default", async () => {
@@ -79,10 +176,10 @@ describe("projects", () => {
         client.assets.fromBytes(new Uint8Array([7]), { projectId: "p-asset" }),
       );
       await client.submit(wf, { projectId: "p-call" });
-      expect(server.state.projectIdHeaders.map((r) => `${r.method} ${r.value}`)).toEqual([
-        "HEAD p-asset",
-        "POST p-asset",
-        "POST p-call",
+      expect(server.state.projectIdHeaders.map((r) => `${r.path} ${r.value}`)).toEqual([
+        "/api/v2/assets/from-hash p-asset",
+        "/api/v2/assets p-asset",
+        "/api/v2/jobs p-call",
       ]);
     });
 
@@ -241,6 +338,18 @@ describe("projects", () => {
       });
     });
 
+    it("keeps a project id of `api` under the API prefix", async () => {
+      const client = new Comfy();
+      await client.projects.listMembers("api");
+      expect(server.state.lastProjectsRequest?.path).toBe("/api/v2/projects/api/members");
+      await client.projects.setMember("api", "u", "viewer");
+      expect(server.state.lastProjectsRequest).toMatchObject({
+        method: "PUT",
+        path: "/api/v2/projects/api/members/u",
+      });
+      expect(server.state.lastAuthorizationHeader).toBe("Bearer k");
+    });
+
     it("removeMember() DELETEs the member", async () => {
       await expect(new Comfy().projects.removeMember("p-1", "u-2")).resolves.toBeUndefined();
       expect(server.state.lastProjectsRequest).toMatchObject({
@@ -264,7 +373,12 @@ describe("projects", () => {
       const client = new Comfy();
       await expect(client.projects.get("")).rejects.toThrow(TypeError);
       await expect(client.projects.removeMember("p-1", "")).rejects.toThrow(TypeError);
-      await expect(client.projects.setMember("p-1", "u-1", "")).rejects.toThrow(TypeError);
+      await expect(client.projects.setMember("p-1", "u-1", "")).rejects.toMatchObject({
+        code: "role_invalid",
+      });
+      await expect(client.projects.create({ name: "" })).rejects.toMatchObject({
+        code: "project_name_invalid",
+      });
       expect(server.state.lastProjectsRequest).toBeNull();
     });
   });

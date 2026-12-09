@@ -2,8 +2,7 @@
  * `client.projects` — Comfy Cloud projects and their members.
  *
  * **Preview:** available to workspaces with Projects enabled. Elsewhere every
- * call raises `Forbidden` with code `projects_not_available`. Mirrors
- * `comfy_sdk`'s `projects` resource in the Python SDK.
+ * call raises `Forbidden` with code `projects_not_available`.
  */
 
 import type {
@@ -13,7 +12,7 @@ import type {
   ProjectMember,
   ProjectMemberList,
 } from "../low/index.js";
-import { translate } from "./exceptions.js";
+import { ComfyError, translate } from "./exceptions.js";
 
 export type { Project, ProjectList, ProjectMember, ProjectMemberList };
 
@@ -44,6 +43,11 @@ export class Projects {
     project: { name: string; description?: string },
     options: ProjectCallOptions = {},
   ): Promise<Project> {
+    if (typeof project.name !== "string" || project.name === "") {
+      throw new ComfyError("project name must be a non-empty string", {
+        code: "project_name_invalid",
+      });
+    }
     const body: { name: string; description?: string } = { name: project.name };
     if (project.description !== undefined) body.description = project.description;
     return translate(() => this.low.createProject(body, options));
@@ -69,6 +73,9 @@ export class Projects {
     role: string,
     options: ProjectCallOptions = {},
   ): Promise<ProjectMember> {
+    if (typeof role !== "string" || role === "") {
+      throw new ComfyError("role must be a non-empty string", { code: "role_invalid" });
+    }
     return translate(() => this.low.setProjectMember(projectId, userId, role, options));
   }
 

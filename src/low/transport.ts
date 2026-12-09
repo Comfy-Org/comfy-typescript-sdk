@@ -258,7 +258,7 @@ export class ComfyLow {
   private readonly ownsTransport: boolean;
   private readonly defaultTimeoutMs: number;
   private readonly userAgent: string;
-  private readonly projectId?: string;
+  private readonly defaultProjectId?: string;
 
   constructor(baseUrl: string, apiKey?: string, options: ComfyLowOptions = {}) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
@@ -267,7 +267,12 @@ export class ComfyLow {
     this.ownsTransport = options.fetch === undefined;
     this.defaultTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.userAgent = buildUserAgent(options.clientInfo);
-    this.projectId = normalizeProjectId(options.projectId);
+    this.defaultProjectId = normalizeProjectId(options.projectId);
+  }
+
+  /** The client's default project ({@link ComfyLowOptions.projectId}), or `undefined`. */
+  get projectId(): string | undefined {
+    return this.defaultProjectId;
   }
 
   private urlFor(path: string): string {
@@ -355,7 +360,14 @@ export class ComfyLow {
    * method below is a thin wrapper over this.
    */
   async request(method: string, path: string, options: RequestOptions = {}): Promise<Response> {
-    const url = this.urlFor(path);
+    return this.requestUrl(method, this.urlFor(path), options);
+  }
+
+  private async requestUrl(
+    method: string,
+    url: string,
+    options: RequestOptions = {},
+  ): Promise<Response> {
     const headers = this.buildHeaders(url, options.headers);
     let body = options.body;
     if (options.json !== undefined) {
@@ -380,18 +392,18 @@ export class ComfyLow {
   }
 
   /**
-   * Adds `X-Comfy-Project-ID` (the per-call id, else the client default) to
-   * `headers`. Called only by the four project-scoped calls; never put it in
-   * {@link buildHeaders}, or it follows redirects (fetch keeps custom headers
-   * across origins and drops only `Authorization`).
+   * `headers` plus `X-Comfy-Project-ID` (the per-call id, else the client
+   * default). Called only by the four project-scoped calls. With the header
+   * set, a redirect is refused rather than followed: fetch keeps custom
+   * headers across origins and drops only `Authorization`.
    */
   private withProject(
     headers: Record<string, string>,
     projectId: string | undefined,
-  ): Record<string, string> {
-    const project = normalizeProjectId(projectId) ?? this.projectId;
-    if (project !== undefined) headers[PROJECT_ID_HEADER] = project;
-    return headers;
+  ): Pick<RequestOptions, "headers" | "redirect"> {
+    const project = normalizeProjectId(projectId) ?? this.defaultProjectId;
+    if (project === undefined) return { headers };
+    return { headers: { ...headers, [PROJECT_ID_HEADER]: project }, redirect: "error" };
   }
 
   private async parseOrRaise<T>(response: Response, ok: readonly number[]): Promise<T> {
@@ -448,7 +460,7 @@ export class ComfyLow {
       headers["Idempotency-Key"] = options.idempotencyKey;
     }
     const response = await this.request("POST", "/assets", {
-      headers: this.withProject(headers, options.projectId),
+      ...this.withProject(headers, options.projectId),
       body: form,
       signal: options.signal,
       timeoutMs: options.timeoutMs,
@@ -470,7 +482,7 @@ export class ComfyLow {
     if (options.filePath !== undefined) json.file_path = options.filePath;
     if (options.tags !== undefined) json.tags = [...options.tags];
     const response = await this.request("POST", "/assets/from-hash", {
-      headers: this.withProject({}, options.projectId),
+      ...this.withProject({}, options.projectId),
       json,
       signal: options.signal,
     });
@@ -483,7 +495,7 @@ export class ComfyLow {
     options: { projectId?: string; signal?: AbortSignal } = {},
   ): Promise<boolean> {
     const response = await this.request("HEAD", `/assets/by-hash/${encodeURIComponent(hash)}`, {
-      headers: this.withProject({}, options.projectId),
+      ...this.withProject({}, options.projectId),
       signal: options.signal,
     });
     if (response.status === 200) return true;
@@ -608,7 +620,7 @@ export class ComfyLow {
       json.metadata = options.metadata;
     }
     const response = await this.request("POST", "/jobs", {
-      headers: this.withProject(headers, options.projectId),
+      ...this.withProject(headers, options.projectId),
       json,
       signal: options.signal,
     });
@@ -726,9 +738,22 @@ export class ComfyLow {
 
   // -- projects (preview; not in spec/openapi.yaml yet) ---------------------
 
+  /**
+   * A projects route, built as a full URL so {@link urlFor} never treats it as
+   * a server link: a project id of `api` would put `/api/` in the path and
+   * send the request (with the bearer token) outside the API prefix.
+   */
+  private projectsRequest(
+    method: string,
+    rest: string,
+    options: RequestOptions = {},
+  ): Promise<Response> {
+    return this.requestUrl(method, `${this.baseUrl}${API_PREFIX}/projects${rest}`, options);
+  }
+
   /** `GET /api/v2/projects` — the projects the caller can see, plus the quota. */
   async listProjects(options: { signal?: AbortSignal } = {}): Promise<ProjectList> {
-    const response = await this.request("GET", "/projects", { signal: options.signal });
+    const response = await this.projectsRequest("GET", "", { signal: options.signal });
     return this.parseOrRaise<ProjectList>(response, [200]);
   }
 
@@ -737,7 +762,7 @@ export class ComfyLow {
     body: CreateProjectBody,
     options: { signal?: AbortSignal } = {},
   ): Promise<Project> {
-    const response = await this.request("POST", "/projects", {
+    const response = await this.projectsRequest("POST", "", {
       json: body,
       signal: options.signal,
     });
@@ -746,8 +771,8 @@ export class ComfyLow {
 
   /** `GET /api/v2/projects/{project_id}`. */
   async getProject(projectId: string, options: { signal?: AbortSignal } = {}): Promise<Project> {
-    const path = `/projects/${pathSegment(projectId, "projectId")}`;
-    const response = await this.request("GET", path, { signal: options.signal });
+    const path = `/${pathSegment(projectId, "projectId")}`;
+    const response = await this.projectsRequest("GET", path, { signal: options.signal });
     return this.parseOrRaise<Project>(response, [200]);
   }
 
@@ -756,8 +781,8 @@ export class ComfyLow {
     projectId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<ProjectMemberList> {
-    const path = `/projects/${pathSegment(projectId, "projectId")}/members`;
-    const response = await this.request("GET", path, { signal: options.signal });
+    const path = `/${pathSegment(projectId, "projectId")}/members`;
+    const response = await this.projectsRequest("GET", path, { signal: options.signal });
     return this.parseOrRaise<ProjectMemberList>(response, [200]);
   }
 
@@ -768,7 +793,7 @@ export class ComfyLow {
     role: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<ProjectMember> {
-    const response = await this.request("PUT", memberPath(projectId, userId), {
+    const response = await this.projectsRequest("PUT", memberPath(projectId, userId), {
       json: { role: requireNonEmpty(role, "role") },
       signal: options.signal,
     });
@@ -781,7 +806,7 @@ export class ComfyLow {
     userId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<void> {
-    const response = await this.request("DELETE", memberPath(projectId, userId), {
+    const response = await this.projectsRequest("DELETE", memberPath(projectId, userId), {
       signal: options.signal,
     });
     await this.parseOrRaise<void>(response, [204]);
@@ -796,7 +821,7 @@ function requireNonEmpty(value: unknown, name: string): string {
 }
 
 function memberPath(projectId: string, userId: string): string {
-  return `/projects/${pathSegment(projectId, "projectId")}/members/${pathSegment(userId, "userId")}`;
+  return `/${pathSegment(projectId, "projectId")}/members/${pathSegment(userId, "userId")}`;
 }
 
 // The exact set of operationIds the transport must cover; the spec-coverage

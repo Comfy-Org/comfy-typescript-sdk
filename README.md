@@ -1083,22 +1083,33 @@ await client.projects.removeMember(project.id, "user-id");
 ```
 
 The id travels as the `X-Comfy-Project-ID` header, sent to the client's own
-API origin on job submission and on asset creation and lookup only. Job
+API origin on job submission and asset uploads only (with a project set, an
+upload's dedup check is `POST /assets/from-hash`, not `HEAD /assets/by-hash`).
+A redirect on one of those calls is refused rather than followed, so the
+header never reaches another host. Job
 reads, cancels, logs, downloads and the `client.projects` calls never carry
 it. It must be 1 to 128 visible ASCII characters, or the SDK throws a
 `TypeError` before sending anything; a project or user id of `.` or `..` is
 rejected the same way. A workflow's uncommitted assets upload
 into the project of the `submit()`/`run()` that uses them, unless the handle
-names its own. A handle that was already committed keeps the asset from its
-first project and is not uploaded again into another one.
+names its own; otherwise the submitting client's default applies. A handle
+that was already committed keeps the asset from its first project and is not
+uploaded again into another one. Concurrent submits sharing a handle upload
+it once. Once a handle has sent an upload, it will not upload into a
+different project: that throws a `ComfyError` with code
+`asset_project_mismatch` before any request.
 Job reads, cancels and logs find the job in the project it was created in.
-`create()` sends only `name` and `description`. `Project` and
+`create()` sends only `name` and `description`; an empty name or member
+role throws a `ComfyError` (code `project_name_invalid` or `role_invalid`)
+before any request. `Project` and
 `ProjectMember` keep any field the server adds, and roles are plain strings
 (`viewer`, `editor`, `project_admin`).
 
 On a workspace without Projects, `client.projects` raises `Forbidden` with
 code `projects_not_available`, carrying the server's message (or "Projects
-is not enabled for this workspace" when it sends none). `permission_denied` and `project_frozen` raise `Forbidden`, a
+is not enabled for this workspace" when it sends none); the Python and Go
+SDKs instead always start that message with "Projects is not enabled for
+this workspace", so branch on `code`, not the message. `permission_denied` and `project_frozen` raise `Forbidden`, a
 missing project `NotFound`, and the other project codes
 (`project_name_taken`, `project_limit_reached`, `not_workspace_member`,
 `project_id_invalid`) a `ComfyError` carrying that `code`.

@@ -224,9 +224,9 @@ export interface ComfyOptions {
   clientInfo?: string;
   /**
    * Default Comfy Cloud project for jobs and asset uploads, sent as
-   * `X-Comfy-Project-ID` on job submission and asset creation and lookup
-   * only. A non-empty per-call `projectId` wins over it; unset means the
-   * workspace's default project.
+   * `X-Comfy-Project-ID` on job submission and asset uploads only. A
+   * non-empty per-call `projectId` wins over it; unset means the workspace's
+   * default project.
    * Must be 1 to 128 visible ASCII characters, else the constructor throws a
    * `TypeError`.
    */
@@ -345,7 +345,7 @@ export class Comfy {
   ): Promise<Job> {
     guardUiFormat(workflow);
     const projectId = normalizeProjectId(options.projectId);
-    const graph = await this.materialize(workflow, options.signal, projectId);
+    const graph = await this.materialize(workflow, options.signal, projectId ?? this.low.projectId);
     const key = options.idempotencyKey ?? newIdempotencyKey();
     // A falsy apiKey (undefined or "") means "no key" — send no extra_data,
     // matching the Python SDK's behavior so the two stay in lockstep.

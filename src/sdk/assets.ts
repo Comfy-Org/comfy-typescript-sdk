@@ -14,10 +14,10 @@
 
 import { basename, extname } from "node:path";
 
-import type { Asset as LowAsset, ComfyLow } from "../low/index.js";
+import { ApiError, type Asset as LowAsset, type ComfyLow } from "../low/index.js";
 import { normalizeProjectId } from "../low/projectId.js";
 import { ASSET_HANDLE, assetReference, newIdempotencyKey } from "./core.js";
-import { translate } from "./exceptions.js";
+import { ComfyError, translate } from "./exceptions.js";
 import { hashBytes, hashFile } from "./hashing.js";
 
 const DEFAULT_CONTENT_TYPE = "application/octet-stream";
@@ -125,6 +125,14 @@ export class Asset {
   private readonly source: Source;
   private readonly projectId?: string;
   private readonly idempotencyKey = newIdempotencyKey();
+  /** In-flight commit, shared by concurrent callers; cleared once it settles. */
+  private committing?: Promise<string>;
+  /**
+   * Project of the first `POST /assets`. `idempotencyKey` is fixed per handle
+   * and only that call sends it, so a retry must not upload into another
+   * project.
+   */
+  private uploadProject?: { value: string | undefined };
   private hashValue?: string;
   private idValue?: string;
   private createdNewValue: boolean | null = null;
@@ -196,25 +204,68 @@ export class Asset {
 
   private async commitInto(projectId: string | undefined, signal?: AbortSignal): Promise<string> {
     if (this.idValue !== undefined) return this.idValue;
+    if (this.committing !== undefined) return this.committing;
+    const project = projectId ?? this.low.projectId;
+    this.committing = this.upload(project, signal);
+    try {
+      return await this.committing;
+    } finally {
+      this.committing = undefined;
+    }
+  }
+
+  private async upload(project: string | undefined, signal?: AbortSignal): Promise<string> {
     const digest = await this.hash();
     const asset = await translate(async () => {
-      if (await this.low.headAssetByHash(digest, { projectId, signal })) {
-        return this.low.assetFromHash(digest, {
-          filePath: this.source.filePath,
-          projectId,
-          signal,
-        });
-      }
+      const existing = await this.existing(digest, project, signal);
+      if (existing !== undefined) return existing;
+      this.pinUploadProject(project);
       const blob = await this.source.opener();
       return this.low.postAssets(blob, this.source.contentType, this.source.filePath, {
         expectedHash: digest,
         idempotencyKey: this.idempotencyKey,
-        projectId,
+        projectId: project,
         signal,
       });
     });
     this.adopt(asset);
-    return this.idValue!;
+    return asset.id;
+  }
+
+  private pinUploadProject(project: string | undefined): void {
+    if (this.uploadProject === undefined) {
+      this.uploadProject = { value: project };
+      return;
+    }
+    if (this.uploadProject.value === project) return;
+    const name = (p: string | undefined) =>
+      p === undefined ? "the workspace's default project" : `project ${JSON.stringify(p)}`;
+    throw new ComfyError(
+      `this asset handle already tried to upload into ${name(this.uploadProject.value)} and` +
+        ` cannot upload into ${name(project)}; create a new handle for that project`,
+      { code: "asset_project_mismatch" },
+    );
+  }
+
+  /** The asset minted over bytes the server already has, or `undefined`. */
+  private async existing(
+    digest: string,
+    project: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<LowAsset | undefined> {
+    const filePath = this.source.filePath;
+    if (project === undefined) {
+      if (!(await this.low.headAssetByHash(digest, { signal }))) return undefined;
+      return this.low.assetFromHash(digest, { filePath, signal });
+    }
+    // HEAD answers a project refusal with no body (a 404 reads as "absent", a
+    // 403 loses its code); from-hash refusals carry their code.
+    try {
+      return await this.low.assetFromHash(digest, { filePath, projectId: project, signal });
+    } catch (exc) {
+      if (exc instanceof ApiError && exc.code === "blob_not_found") return undefined;
+      throw exc;
+    }
   }
 
   /**
@@ -224,8 +275,11 @@ export class Asset {
    * not uploaded again.
    */
   async asReference(signal?: AbortSignal, options: { projectId?: string } = {}) {
-    await this.commitInto(this.projectId ?? normalizeProjectId(options.projectId), signal);
-    return assetReference(this.idValue!, { hash: this.hashValue, filePath: this.source.filePath });
+    const id = await this.commitInto(
+      this.projectId ?? normalizeProjectId(options.projectId),
+      signal,
+    );
+    return assetReference(id, { hash: this.hashValue, filePath: this.source.filePath });
   }
 
   /**

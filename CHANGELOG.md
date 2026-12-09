@@ -23,14 +23,17 @@ entry. See CONTRIBUTING.md.
   `new Comfy({ projectId })` sets a default project, and `submit()`, `run()`
   and the `client.assets.from*` constructors take a per-call `projectId` that
   wins over it; an empty per-call `projectId` counts as unset. The id is sent
-  as `X-Comfy-Project-ID` to the API origin on job submission and on asset
-  creation and lookup only, and is checked locally (1 to 128 visible ASCII
-  characters) before any request. With no project set, requests are
+  as `X-Comfy-Project-ID` to the API origin on job submission and asset
+  uploads only (with a project set, the dedup check uses `POST
+/assets/from-hash` instead of `HEAD /assets/by-hash`); a redirect on those
+  calls is refused, not followed. It is checked locally (1 to 128 visible
+  ASCII characters) before any request. With no project set, requests are
   unchanged. `client.projects` lists, creates (sending only `name` and
   `description`) and reads projects and manages their members (`list`,
   `create`, `get`, `listMembers`, `setMember`, `removeMember`). A workspace without Projects raises `Forbidden` with code
   `projects_not_available`. `permission_denied` and `project_frozen` now raise
-  `Forbidden` on every route, not only on `client.projects`.
+  `Forbidden` on every route, not only on `client.projects`. Concurrent
+  commits of one asset handle now share a single upload.
 
 ### Changed
 
