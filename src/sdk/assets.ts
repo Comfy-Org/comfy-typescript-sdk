@@ -16,7 +16,7 @@ import { basename, extname } from "node:path";
 
 import { ApiError, type Asset as LowAsset, type ComfyLow } from "../low/index.js";
 import { normalizeProjectId } from "../low/projectId.js";
-import { ASSET_HANDLE, assetReference, newIdempotencyKey } from "./core.js";
+import { ASSET_HANDLE, assetReference, CHECK_PLACEMENT, newIdempotencyKey } from "./core.js";
 import { ComfyError, translate } from "./exceptions.js";
 import { hashBytes, hashFile } from "./hashing.js";
 
@@ -313,6 +313,14 @@ export class Asset {
     return asset.id;
   }
 
+  /** Throws `asset_project_mismatch` if this handle cannot be used in a job in `projectId`. */
+  [CHECK_PLACEMENT](projectId: string | null): void {
+    if (this.projectId !== undefined && this.projectId !== projectId) {
+      throw projectMismatch(this.projectId, projectId);
+    }
+    this.checkProject(projectId);
+  }
+
   private checkProject(project: string | null): void {
     const bound = this.boundProject;
     if (bound !== undefined && bound.value !== project) throw projectMismatch(bound.value, project);
@@ -355,9 +363,7 @@ export class Asset {
       const id = await this.commitInto(this.projectId, signal, false);
       return assetReference(id, { hash: this.hashValue, filePath: this.source.filePath });
     }
-    if (this.projectId !== undefined && this.projectId !== callProject) {
-      throw projectMismatch(this.projectId, callProject);
-    }
+    this[CHECK_PLACEMENT](callProject);
     const id = await this.commitInto(callProject, signal, true);
     return assetReference(id, { hash: this.hashValue, filePath: this.source.filePath });
   }

@@ -1100,7 +1100,9 @@ uses them: its `projectId`, else the submitting client's default, else the
 workspace's default project (not the default of the client that made the
 handle). A job reads assets only from its own project, so a handle's own
 `projectId` must match the job's project, or the submit throws a `ComfyError`
-with code `asset_project_mismatch` before any request. A
+with code `asset_project_mismatch` before any request. Every handle in the
+workflow is checked before any is uploaded, so a mismatch anywhere sends
+nothing and leaves the other handles unbound. A
 handle belongs to one project: the one it was committed into, or first tried
 to upload into. Using it in a job in a different project throws a
 `ComfyError` with code `asset_project_mismatch` before any request, including

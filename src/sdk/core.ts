@@ -53,8 +53,12 @@ export function assetReference(
 // `Asset` here (avoids a core <-> assets circular import).
 export const ASSET_HANDLE = Symbol("comfy.assetHandle");
 
+/** Checks, without a request, that a handle can be placed in a job's project. */
+export const CHECK_PLACEMENT = Symbol("comfy.checkPlacement");
+
 export interface AssetHandleLike {
   readonly [ASSET_HANDLE]: true;
+  [CHECK_PLACEMENT](projectId: string | null): void;
   asReference(
     signal?: AbortSignal,
     options?: { projectId?: string | null },

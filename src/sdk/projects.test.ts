@@ -338,6 +338,28 @@ describe("projects", () => {
       ]);
     });
 
+    it("checks every handle before committing any", async () => {
+      const client = new Comfy();
+      const fresh = client.assets.fromBytes(new Uint8Array([19]));
+      const owned = client.assets.fromBytes(new Uint8Array([20]), { projectId: "p-x" });
+      const bound = client.assets.fromBytes(new Uint8Array([21]));
+      await bound.asReference(undefined, { projectId: "p-y" });
+      server.state.projectIdHeaders.length = 0;
+      for (const other of [owned, bound]) {
+        const wf = client.workflows.fromJson({ "1": { inputs: {} }, "2": { inputs: {} } });
+        wf.setInput("1", "image", fresh);
+        wf.setInput("2", "image", other);
+        await expect(client.submit(wf, { projectId: "p-call" })).rejects.toMatchObject({
+          code: "asset_project_mismatch",
+        });
+      }
+      expect(server.state.projectIdHeaders).toEqual([]);
+      expect(fresh.id).toBeUndefined();
+      // `fresh` was left unbound, so it can still go into another project.
+      await fresh.asReference(undefined, { projectId: "p-other" });
+      expect(server.state.projectIdHeaders.map((r) => r.value)).toEqual(["p-other", "p-other"]);
+    });
+
     it("sends no project header on job reads, output downloads or asset reads", async () => {
       const client = new Comfy({ projectId: "p-default" });
       const job = await client.run(client.workflows.fromJson({ "1": {} }));

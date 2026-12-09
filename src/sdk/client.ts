@@ -55,7 +55,7 @@ import {
   substituteAssetHandles,
   SUCCESS,
 } from "./core.js";
-import type { AssetHandleLike } from "./core.js";
+import { CHECK_PLACEMENT, type AssetHandleLike } from "./core.js";
 import {
   ComfyError,
   JobFailed,
@@ -296,6 +296,8 @@ export class Comfy {
     projectId?: string | null,
   ): Promise<WorkflowGraph> {
     const handles = findAssetHandles(workflow.json);
+    // Check every handle first, so a mismatch sends nothing and binds none.
+    if (projectId !== undefined) for (const handle of handles) handle[CHECK_PLACEMENT](projectId);
     const refs = new Map<AssetHandleLike, AssetReference>();
     for (const handle of handles) {
       refs.set(handle, await handle.asReference(signal, { projectId }));
