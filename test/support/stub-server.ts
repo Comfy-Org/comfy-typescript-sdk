@@ -208,6 +208,18 @@ export interface ServerState {
   /** The raw `User-Agent` header value of the most recent request, or
    * `null` if that request carried none. */
   lastUserAgentHeader: string | null;
+  /** `X-Comfy-Project-ID` of the most recent request, or `null` if absent. */
+  lastProjectIdHeader: string | null;
+  /** `X-Comfy-Project-ID` (or `null`) of every request, in arrival order. */
+  projectIdHeaders: { method: string; path: string; value: string | null }[];
+  /** When set, every `/projects` route answers with this error envelope. */
+  projectsError: { status: number; code: string; message: string } | null;
+  /** Method, raw path and parsed JSON body of the most recent `/projects` request. */
+  lastProjectsRequest: { method: string; path: string; body: unknown } | null;
+  /** When set, `POST /assets/from-hash` answers with this error envelope. */
+  fromHashError: { status: number; code: string; message: string } | null;
+  /** When set, `POST /jobs` answers 307 to this URL. */
+  jobsRedirectTo: string | null;
 }
 
 function defaultState(): ServerState {
@@ -270,6 +282,12 @@ function defaultState(): ServerState {
     idempotency: new Map(),
     lastAuthorizationHeader: null,
     lastUserAgentHeader: null,
+    lastProjectIdHeader: null,
+    projectIdHeaders: [],
+    projectsError: null,
+    lastProjectsRequest: null,
+    fromHashError: null,
+    jobsRedirectTo: null,
   };
 }
 
@@ -401,10 +419,21 @@ export class StubServer {
     const state = this.state;
     state.lastAuthorizationHeader = (req.headers.authorization as string | undefined) ?? null;
     state.lastUserAgentHeader = (req.headers["user-agent"] as string | undefined) ?? null;
+    state.lastProjectIdHeader = (req.headers["x-comfy-project-id"] as string | undefined) ?? null;
+    state.projectIdHeaders.push({
+      method: req.method ?? "",
+      path,
+      value: state.lastProjectIdHeader,
+    });
 
     if (!this.authOk(req)) {
       await readBody(req);
       sendError(res, 401, "unauthorized", "no key");
+      return;
+    }
+
+    if (path === "/api/v2/projects" || path.startsWith("/api/v2/projects/")) {
+      await this.serveProjects(req, res, path);
       return;
     }
 
@@ -713,10 +742,66 @@ export class StubServer {
     sendJson(res, 201, assetJson("asset_uploaded_01", state.serverHash, true, body.length));
   }
 
+  private async serveProjects(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+  ): Promise<void> {
+    const state = this.state;
+    const raw = (await readBody(req)).toString("utf-8");
+    const body: unknown = raw ? JSON.parse(raw) : null;
+    // `path` is still percent-encoded, so a test can assert on the escaping.
+    state.lastProjectsRequest = { method: req.method ?? "", path, body };
+    if (state.projectsError) {
+      const { status, code, message } = state.projectsError;
+      sendError(res, status, code, message);
+      return;
+    }
+    const segments = path.split("/").slice(4).map(decodeURIComponent);
+    const [projectId, sub, userId] = segments;
+    if (segments.length === 0 && req.method === "GET") {
+      sendJson(res, 200, {
+        projects: [{ id: "p-1", name: "Alpha", description: null, extra_field: 1 }],
+        quota: { max_active: 5, active: 1, can_create: true },
+        projects_in_use: 1,
+      });
+      return;
+    }
+    if (segments.length === 0 && req.method === "POST") {
+      sendJson(res, 201, { id: "p-new", ...(body as object), created_at: "2026-12-01T00:00:00Z" });
+      return;
+    }
+    if (segments.length === 1 && req.method === "GET") {
+      sendJson(res, 200, { id: projectId, name: "Alpha" });
+      return;
+    }
+    if (segments.length === 2 && sub === "members" && req.method === "GET") {
+      sendJson(res, 200, {
+        members: [{ user_id: "u-1", role: "project_admin", email: "a@example.invalid" }],
+      });
+      return;
+    }
+    if (segments.length === 3 && sub === "members" && req.method === "PUT") {
+      sendJson(res, 200, { user_id: userId, role: (body as { role?: string }).role });
+      return;
+    }
+    if (segments.length === 3 && sub === "members" && req.method === "DELETE") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    sendError(res, 404, "not_found");
+  }
+
   private async postFromHash(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const state = this.state;
     state.fromHashCount += 1;
     const body = JSON.parse((await readBody(req)).toString("utf-8") || "{}") as { hash?: string };
+    if (state.fromHashError) {
+      const { status, code, message } = state.fromHashError;
+      sendError(res, status, code, message);
+      return;
+    }
     if (body.hash && state.knownHashes.has(body.hash)) {
       sendJson(res, 201, assetJson("asset_dedup_01", body.hash, false, 33));
     } else {
@@ -728,6 +813,11 @@ export class StubServer {
     const state = this.state;
     state.submitCount += 1;
     const raw = (await readBody(req)).toString("utf-8");
+    if (state.jobsRedirectTo !== null) {
+      res.writeHead(307, { Location: state.jobsRedirectTo });
+      res.end();
+      return;
+    }
     const body: Record<string, unknown> = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
     state.lastWorkflow = (body.workflow as Record<string, unknown> | undefined) ?? null;
     state.lastPostJobsBody = body;

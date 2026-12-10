@@ -1061,6 +1061,73 @@ one of code `invalid_cursor`. A server that hands back a `next_cursor` the walk
 has already followed raises a `ComfyError` of code `unexpected_response`, since
 following it would fetch the same pages forever.
 
+## Projects (preview)
+
+Available to workspaces with Projects enabled. A project scopes jobs and
+uploaded assets on Comfy Cloud. Set a default for the client, or pass
+`projectId` per call; the per-call value wins, an empty per-call
+`projectId` counts as unset (the client default applies), and with neither
+the workspace's default project is used, exactly as before.
+
+```ts
+const client = new Comfy({ projectId: "p-..." }); // default for this client
+
+const job = await client.run(wf, { projectId: "p-other" }); // this run only
+const photo = client.assets.fromFile("photo.png", { projectId: "p-other" });
+
+const { projects, quota } = await client.projects.list();
+const project = await client.projects.create({ name: "Campaign", description: "Q1 assets" });
+await client.projects.setMember(project.id, "user-id", "editor");
+const { members } = await client.projects.listMembers(project.id);
+await client.projects.removeMember(project.id, "user-id");
+```
+
+The id travels as the `X-Comfy-Project-ID` header, sent to the client's own
+API origin on job submission and asset uploads only. With a project set, an
+upload's dedup check is `POST /assets/from-hash`, not `HEAD /assets/by-hash`,
+and only its `blob_not_found` answer leads to an upload; any other refusal,
+including a 404 with another code, is raised as is.
+When the header is sent, a redirect on that call is refused rather than
+followed, so the header never reaches another host; calls without a project
+follow redirects as before. Job reads, cancels, logs, downloads and the
+`client.projects` calls never carry it. It must be 1 to 128 visible ASCII
+characters, or the SDK throws a `TypeError` before sending anything. A
+`client.projects` call also rejects `.` or `..` as a project or user id, since
+they would change the request path; as a header value they are sent as is.
+
+A workflow's assets are placed in the project of the `submit()`/`run()` that
+uses them: its `projectId`, else the submitting client's default, else the
+workspace's default project (not the default of the client that made the
+handle). A job reads assets only from its own project, so a handle's own
+`projectId` must match the job's project, or the submit throws a `ComfyError`
+with code `asset_project_mismatch` before any request. Every handle in the
+workflow is checked before any is uploaded, so a mismatch anywhere sends
+nothing and leaves the other handles unbound. A
+handle belongs to one project: the one it was committed into, or first tried
+to upload into. Using it in a job in a different project throws a
+`ComfyError` with code `asset_project_mismatch` before any request, including
+after a concurrent commit into another project has succeeded, so use one
+handle per project. Plain reads of a committed handle (`commit()`,
+`asReference()`, `getDownloadUrl()`) never throw it. Concurrent commits of one
+handle into the same project share one upload, and each caller's `signal`
+cancels only its own wait (the upload stops once every caller has aborted).
+Job reads, cancels and logs find the job in the project it was created in.
+`create()` sends only `name` and `description`; an empty name or member
+role throws a `ComfyError` (code `project_name_invalid` or `role_invalid`)
+before any request. `Project` and
+`ProjectMember` keep any field the server adds, and roles are plain strings
+(`viewer`, `editor`, `project_admin`).
+
+On a workspace without Projects, `client.projects` raises `Forbidden` with
+code `projects_not_available`, carrying the server's message (or "Projects
+is not enabled for this workspace" when it sends none); the Python and Go
+SDKs instead always start that message with "Projects is not enabled for
+this workspace", so branch on `code`, not the message. `permission_denied`
+and `project_frozen` raise `Forbidden`, a missing project `NotFound`, and the
+other project codes
+(`project_name_taken`, `project_limit_reached`, `not_workspace_member`,
+`project_id_invalid`) a `ComfyError` carrying that `code`.
+
 ## The workflow behind a job
 
 A job handle rehydrated by ID alone — `await client.jobs.get(jobId)` — has
