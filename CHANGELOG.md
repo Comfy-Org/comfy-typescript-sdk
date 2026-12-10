@@ -11,6 +11,8 @@ remain the authoritative record for those versions.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
 <!--
 Add user-visible changes here under Added / Changed / Deprecated / Removed /
 Fixed / Security. Internal-only changes (refactors, tests, CI) do not need an
@@ -890,7 +892,8 @@ First public release of the Comfy API v2 TypeScript SDK (`@comfyorg/sdk`).
   Cloud, and serverless: upload and dedup inputs, submit a workflow, follow it
   (poll or SSE), and download outputs. Requires Node >= 22.
 
-[Unreleased]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.3.0...v0.4.0
