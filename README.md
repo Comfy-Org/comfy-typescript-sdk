@@ -1122,8 +1122,9 @@ On a workspace without Projects, `client.projects` raises `Forbidden` with
 code `projects_not_available`, carrying the server's message (or "Projects
 is not enabled for this workspace" when it sends none); the Python and Go
 SDKs instead always start that message with "Projects is not enabled for
-this workspace", so branch on `code`, not the message. `permission_denied` and `project_frozen` raise `Forbidden`, a
-missing project `NotFound`, and the other project codes
+this workspace", so branch on `code`, not the message. `permission_denied`
+and `project_frozen` raise `Forbidden`, a missing project `NotFound`, and the
+other project codes
 (`project_name_taken`, `project_limit_reached`, `not_workspace_member`,
 `project_id_invalid`) a `ComfyError` carrying that `code`.
 
