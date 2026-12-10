@@ -1,10 +1,12 @@
 /** `comfy.models.run` against a stubbed router: the call, the result shape,
  * the headers it sends and reads, its deadline, and its failures. */
+import { gzipSync } from "node:zlib";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { attachedDispatcher } from "../../test/support/dispatchers.js";
 import { RouterStubServer, withRouterStub } from "../../test/support/router-stub-server.js";
-import { parseDroppedParams } from "./models.js";
+import { parseCreditsUsed, parseDroppedParams } from "./models.js";
 import {
   comfy,
   ComfyError,
@@ -113,6 +115,12 @@ describe("comfy.models.run on success", () => {
         // `null` here is "the provider asked for served it", not "unknown".
         servingProvider: null,
         droppedParams: null,
+        // A fresh run: Router sends no `Idempotent-Replayed` at all, so this
+        // is "ran for real, and was charged for" rather than "unknown".
+        replayed: false,
+        // The stub stamped no `X-Comfy-Credits-Used`: `null` is "not
+        // reported", which is a different answer from a reported `"0"`.
+        creditsUsed: null,
       });
     });
   });
@@ -211,6 +219,202 @@ describe("comfy.models.run on success", () => {
   });
 });
 
+describe("comfy.models.run and Idempotent-Replayed", () => {
+  /** A model whose partner answers with bytes, for the binary arm below. */
+  const AUDIO_MODEL = "elevenlabs/eleven_v3";
+  const MP3 = new Uint8Array([0x49, 0x44, 0x33, 0x04]);
+
+  it("reports replayed: false on a fresh run, which sends no such header", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+
+      const result = await comfy.models.run(MODEL, {});
+
+      // The fixture really is a fresh run: the stub only stamps the header
+      // when asked, so `false` here is read off an absent header rather than
+      // off a `false` nothing sends.
+      expect(server.state.idempotentReplayed).toBe(false);
+      expect(result.replayed).toBe(false);
+    });
+  });
+
+  it("reports replayed: true on a plain 200 that carries the header", async () => {
+    // No collect loop and no retry involved — a caller's OWN re-send under a
+    // supplied `idempotencyKey` reaches Router as one ordinary request and is
+    // answered off the record. That path never touches `retry.ts`, so it is
+    // worth its own fixture rather than being left to the collect tests.
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.idempotentReplayed = true;
+
+      const result = await comfy.models.run(MODEL, {});
+
+      expect(result.kind).toBe("json");
+      expect(result.replayed).toBe(true);
+    });
+  });
+
+  it("reports it on the binary arm too — the two arms mirror each other", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.contentType = "audio/mpeg";
+      server.state.body = MP3;
+      server.state.idempotentReplayed = true;
+
+      const result = await comfy.models.run(AUDIO_MODEL, {});
+
+      // A replayed generation is handed back byte for byte, so the arm a
+      // replay lands on is the arm the original landed on.
+      expect(result.kind).toBe("binary");
+      expect(result.replayed).toBe(true);
+    });
+  });
+
+  it("branches on the header's PRESENCE, not on its value", async () => {
+    // Router's own contract says to: "The header is absent on a fresh run
+    // rather than sent as `false`, so branch on its presence." So a literal
+    // `false` on the wire — which Router does not send, but which a proxy or a
+    // later server could — is still a replay, because its ARRIVAL is the only
+    // thing that carries meaning. Reading the value instead would report a
+    // replayed call as a fresh charge, which is the exact confusion this field
+    // exists to end.
+    for (const value of ["false", "", "0"]) {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = () => ({
+          status: 200,
+          body: { images: [] },
+          headers: { "Idempotent-Replayed": value },
+        });
+
+        const result = await comfy.models.run(MODEL, {});
+
+        expect(result.replayed, JSON.stringify(value)).toBe(true);
+      });
+    }
+  });
+});
+
+describe("comfy.models.run and X-Comfy-Credits-Used", () => {
+  /** A model whose partner answers with bytes, for the binary arm below. */
+  const AUDIO_MODEL = "elevenlabs/eleven_v3";
+
+  it("surfaces the header verbatim on a stamped JSON run", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.creditsUsed = "0.42";
+
+      const result = await comfy.models.run(MODEL, {});
+
+      // Verbatim, and a STRING: the wire value is decimal and a caller
+      // reconciling money parses it deliberately rather than receiving a
+      // float this SDK chose the rounding of.
+      expect(result.creditsUsed).toBe("0.42");
+      expect(typeof result.creditsUsed).toBe("string");
+    });
+  });
+
+  it("surfaces it on a binary run too — the arms mirror each other", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.contentType = "audio/mpeg";
+      server.state.body = new Uint8Array([0x49, 0x44, 0x33, 0x04]);
+      server.state.creditsUsed = "1.50";
+
+      const result = await comfy.models.run(AUDIO_MODEL, {});
+
+      expect(result.kind).toBe("binary");
+      expect(result.creditsUsed).toBe("1.50");
+    });
+  });
+
+  it("is null when the response carried no such header", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.creditsUsed = null;
+
+      const result = await comfy.models.run(MODEL, {});
+
+      // "Not reported", NOT "free" — a sizeable share of real Router runs
+      // carry no header today even where the cost is known, so a caller that
+      // sums this as zero understates spend.
+      expect(result.creditsUsed).toBeNull();
+    });
+  });
+
+  it("reads a blank header as absent rather than as a cost of zero", async () => {
+    // A present-but-empty `X-Comfy-Credits-Used:` is the one value that
+    // defeats the whole `string | null` design if it is passed through: `""`
+    // survives the documented `creditsUsed != null` presence check and then
+    // reads as `0` through `Number("")`, so a caller following the TSDoc to
+    // the letter books a run as free that Router never priced.
+    for (const blank of ["", "   "]) {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.creditsUsed = blank;
+
+        const result = await comfy.models.run(MODEL, {});
+
+        expect(result.creditsUsed).toBeNull();
+      });
+    }
+  });
+
+  it("trims a padded value rather than handing back the padding", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.creditsUsed = " 0.42 ";
+
+      expect((await comfy.models.run(MODEL, {})).creditsUsed).toBe("0.42");
+    });
+  });
+
+  it('keeps a reported "0" distinguishable from an absent header', async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.creditsUsed = "0";
+      const reportedZero = await comfy.models.run(MODEL, {});
+
+      server.state.creditsUsed = null;
+      const notReported = await comfy.models.run(MODEL, {});
+
+      // The whole reason the field is `string | null` rather than a number:
+      // `"0"` is a real reported cost and absence is silence, so the two must
+      // not collapse. Both readings of a numeric field would collapse them —
+      // `Number(null)` is `0`, and `"0"` is falsy once parsed.
+      expect(reportedZero.creditsUsed).toBe("0");
+      expect(notReported.creditsUsed).toBeNull();
+      expect(reportedZero.creditsUsed).not.toBe(notReported.creditsUsed);
+      // Branch on PRESENCE — the first pair below. The second pair is the
+      // bug this test encodes against: a value-based check reads the free
+      // call and the unreported one identically.
+      expect(reportedZero.creditsUsed !== null).toBe(true);
+      expect(notReported.creditsUsed !== null).toBe(false);
+      expect(Number(reportedZero.creditsUsed) !== 0).toBe(Number(notReported.creditsUsed) !== 0);
+    });
+  });
+
+  describe("parseCreditsUsed", () => {
+    it("normalizes only absence and blankness", () => {
+      expect(parseCreditsUsed(null)).toBeNull();
+      expect(parseCreditsUsed("")).toBeNull();
+      expect(parseCreditsUsed("\t \n")).toBeNull();
+      expect(parseCreditsUsed(" 0.42 ")).toBe("0.42");
+      // A reported zero is a COST, and survives every trimming above.
+      expect(parseCreditsUsed("0")).toBe("0");
+    });
+
+    it("hands back a value it cannot read rather than guessing at a price", () => {
+      // What `Headers.get` produces from a header sent twice. Picking one of
+      // the two figures would invent a charge; returning `null` would claim
+      // Router reported nothing, when it reported this. Neither is this
+      // SDK's call to make, so the caller's own parse is where it fails.
+      expect(parseCreditsUsed("0.42, 0.42")).toBe("0.42, 0.42");
+      expect(parseCreditsUsed("free")).toBe("free");
+    });
+  });
+});
+
 describe("comfy.models.run and Idempotency-Key", () => {
   it("sends one on every call", async () => {
     await withRouterStub(async (server) => {
@@ -237,6 +441,75 @@ describe("comfy.models.run and Idempotency-Key", () => {
       useStub(server);
       await comfy.models.run(MODEL, {}, { idempotencyKey: "my-own-key" });
       expect(server.state.lastIdempotencyKey).toBe("my-own-key");
+    });
+  });
+});
+
+describe("comfy.models.run stamps the Idempotency-Key onto every failure", () => {
+  it("stamps a raw transport failure, preserving its TypeError identity", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.resetTimes = 1; // socket destroyed mid-request — no status at all
+
+      const err = (await comfy.models
+        .run(MODEL, {}, { retry: false, idempotencyKey: "k-transport" })
+        .catch((e: unknown) => e)) as TypeError & Record<string, unknown>;
+
+      expect(err).toBeInstanceOf(TypeError);
+      expect(err.message).toBe("fetch failed"); // identity + message untouched
+      expect(err.idempotencyKey).toBe("k-transport");
+      // On a transport failure there is no response to read either off.
+      expect(err.requestId).toBeNull();
+      expect(err.retryAfter).toBeNull();
+    });
+  });
+
+  it("stamps a transport failure with the key the SDK minted when none was passed", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.resetTimes = 1;
+
+      const err = (await comfy.models
+        .run(MODEL, {}, { retry: false })
+        .catch((e: unknown) => e)) as TypeError & Record<string, unknown>;
+
+      expect(err).toBeInstanceOf(TypeError);
+      expect(server.state.idempotencyKeys).toHaveLength(1);
+      expect(err.idempotencyKey).toBe(server.state.idempotencyKeys[0]);
+    });
+  });
+
+  it("stamps an already-aborted signal's AbortError", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const controller = new AbortController();
+      controller.abort();
+
+      const err = (await comfy.models
+        .run(MODEL, {}, { signal: controller.signal, idempotencyKey: "k-abort" })
+        .catch((e: unknown) => e)) as Error & Record<string, unknown>;
+
+      expect(err).not.toBeInstanceOf(ComfyError);
+      expect(err.name).toBe("AbortError");
+      expect(err.idempotencyKey).toBe("k-abort");
+    });
+  });
+
+  it("stamps a bare 502 without overwriting the retryAfter it read off the header", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 502;
+      server.state.retryAfter = "12";
+      server.state.body = { detail: "bad gateway", error_type: "provider_error" };
+
+      const err = (await comfy.models
+        .run(MODEL, {}, { retry: false, idempotencyKey: "k-502" })
+        .catch((e: unknown) => e)) as ComfyError;
+
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.httpStatus).toBe(502);
+      expect(err.idempotencyKey).toBe("k-502");
+      expect(err.retryAfter).toBe(12); // the header's pace survives the stamp
     });
   });
 });
@@ -391,6 +664,25 @@ describe("comfy.models.run failures", () => {
         expect(err, errorType).toBeInstanceOf(cls);
         expect(err.code).toBe(errorType);
         expect(err.requestId).toBe("6f1a1a6e-6a53-4a5f-9d3a-2b3b0a1f9c21");
+      });
+    }
+  });
+
+  it("keeps a bucket named after an Object.prototype key a typed ComfyError", async () => {
+    // `X-Comfy-Error-Type` is server-controlled. A plain index into the bucket
+    // table would resolve these off `Object.prototype`: `constructor` builds a
+    // `String` wrapper, `toString` is not a constructor at all.
+    for (const errorType of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.status = 400;
+        server.state.errorType = errorType;
+        server.state.body = { detail: "nope", error_type: errorType };
+        const err = await comfy.models.run(MODEL, {}).catch((e: unknown) => e);
+        if (!(err instanceof ComfyError)) throw err;
+        expect(err.constructor, errorType).toBe(ComfyError);
+        expect(err.code).toBe(errorType);
+        expect(err.httpStatus).toBe(400);
       });
     }
   });
@@ -553,6 +845,39 @@ describe("comfy.models.run failures", () => {
       expect(err.requestId).toBe("6f1a1a6e-6a53-4a5f-9d3a-2b3b0a1f9c21");
     });
   });
+
+  it("keeps the identifiers when parsing a declared-JSON 200 fails for a reason other than its shape", async () => {
+    // A `RangeError` (a nesting too deep for the stack, a string too long to
+    // allocate) is not the body's fault, but it must still leave as a
+    // ComfyError carrying what a caller needs to re-collect the generation.
+    const marker = '{"rangeErrorMarker":true}';
+    const realParse = JSON.parse;
+    const spy = vi.spyOn(JSON, "parse").mockImplementation((text: string, reviver?) => {
+      if (text === marker) throw new RangeError("Maximum call stack size exceeded");
+      return realParse(text, reviver) as unknown;
+    });
+    try {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.contentType = "application/json";
+        server.state.body = marker;
+
+        const err = await comfy.models.run(MODEL, {}).catch((e: unknown) => e);
+
+        if (!(err instanceof ComfyError)) throw err;
+        expect(err.code).toBe("unexpected_response");
+        expect(err.httpStatus).toBe(200);
+        expect(err.requestId).toBe("6f1a1a6e-6a53-4a5f-9d3a-2b3b0a1f9c21");
+        expect(err.idempotencyKey).toEqual(expect.any(String));
+        expect(err.cause).toBeInstanceOf(RangeError);
+        // Not blamed on the body, which may well be a valid document.
+        expect(err.message).not.toContain("is not JSON");
+        expect(err.message).toContain("ran out of resources");
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 /**
@@ -639,6 +964,10 @@ describe("comfy.models.run on a binary result", () => {
         requestId: "6f1a1a6e-6a53-4a5f-9d3a-2b3b0a1f9c21",
         servingProvider: null,
         droppedParams: null,
+        replayed: false,
+        // The stub stamped no `X-Comfy-Credits-Used`: `null` is "not
+        // reported", which is a different answer from a reported `"0"`.
+        creditsUsed: null,
       });
     });
   });
@@ -762,6 +1091,105 @@ describe("comfy.models.run on a binary result", () => {
     });
   });
 
+  it("returns headerless bytes too long to decode as bytes, not as an error", async () => {
+    // A string past V8's length limit, which `maxBytes: null` makes
+    // reachable, fails the DECODE rather than the parse — nothing was parsed,
+    // so it says nothing about whether the body was JSON, and the bytes are
+    // the one lossless answer. Simulated, since the real size is ~512 MiB.
+    const bytes = new Uint8Array([0x7b, 0x7d, 0x00, 0x01]);
+    const realDecode = TextDecoder.prototype.decode;
+    const spy = vi.spyOn(TextDecoder.prototype, "decode").mockImplementation(function (
+      this: TextDecoder,
+      input,
+      options,
+    ) {
+      if (
+        input instanceof Uint8Array &&
+        input.byteLength === bytes.byteLength &&
+        input.every((b, i) => b === bytes[i])
+      ) {
+        throw new RangeError("Invalid string length");
+      }
+      return realDecode.call(this, input, options);
+    });
+    try {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.contentType = null;
+        server.state.body = bytes;
+
+        const result = await comfy.models.run(AUDIO_MODEL, {});
+
+        expect(result.kind).toBe("binary");
+        if (result.kind !== "binary") throw new Error("unreachable");
+        expect(Array.from(result.data)).toEqual(Array.from(bytes));
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("returns a headerless 200 the parser ran out of room on as bytes, not as an error", async () => {
+    // Nothing declared a document, and a re-collect fails the same way, so
+    // the bytes are the one lossless answer — as for a decode failure.
+    const marker = '{"rangeErrorMarker":true}';
+    const realParse = JSON.parse;
+    const spy = vi.spyOn(JSON, "parse").mockImplementation((text: string, reviver?) => {
+      if (text === marker) throw new RangeError("Maximum call stack size exceeded");
+      return realParse(text, reviver) as unknown;
+    });
+    try {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.contentType = null;
+        server.state.body = marker;
+
+        const result = await comfy.models.run(AUDIO_MODEL, {});
+
+        expect(result.kind).toBe("binary");
+        if (result.kind !== "binary") throw new Error("unreachable");
+        expect(new TextDecoder().decode(result.data)).toBe(marker);
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("says decoding, not parsing, when a declared-JSON 200 is too long to decode", async () => {
+    const bytes = new Uint8Array([0x7b, 0x7d, 0x20, 0x20, 0x20]);
+    const realDecode = TextDecoder.prototype.decode;
+    const spy = vi.spyOn(TextDecoder.prototype, "decode").mockImplementation(function (
+      this: TextDecoder,
+      input,
+      options,
+    ) {
+      if (
+        input instanceof Uint8Array &&
+        input.byteLength === bytes.byteLength &&
+        input.every((b, i) => b === bytes[i])
+      ) {
+        throw new RangeError("Invalid string length");
+      }
+      return realDecode.call(this, input, options);
+    });
+    try {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.contentType = "application/json";
+        server.state.body = bytes;
+
+        const err = await comfy.models.run(AUDIO_MODEL, {}).catch((e: unknown) => e);
+
+        if (!(err instanceof ComfyError)) throw err;
+        expect(err.code).toBe("unexpected_response");
+        expect(err.cause).toBeInstanceOf(RangeError);
+        expect(err.message).toContain("ran out of resources decoding");
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("still refuses a 202, whatever the body's media type says", async () => {
     await withRouterStub(async (server) => {
       useStub(server);
@@ -812,6 +1240,9 @@ describe("comfy.models.run on a binary result", () => {
       // Both attempts under the one key: the collect is a re-ask for the
       // generation the first attempt already started, not a second run.
       expect(new Set(server.state.idempotencyKeys).size).toBe(1);
+      // And the caller can SEE that: the bytes came off the key's record, so
+      // a spend tracker must not count this result a second time.
+      expect(result.replayed).toBe(true);
       expect(result.kind).toBe("binary");
       if (result.kind !== "binary") throw new Error("unreachable");
       expect(result.contentType).toBe("audio/mpeg");
@@ -947,6 +1378,68 @@ describe("comfy.models.run response size cap", () => {
     });
   });
 
+  it("measures a compressed body by its decoded bytes, not its Content-Length", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      // Eleven decoded bytes whose gzip framing alone puts the declared
+      // (encoded) length past a 20-byte cap. `fetch` hands over the decoded
+      // body, which is what the cap governs, so this is not a breach.
+      const small = gzipSync(Buffer.from('{"ok":true}'));
+      expect(small.byteLength).toBeGreaterThan(20);
+      server.state.respond = () => ({
+        status: 200,
+        body: small,
+        contentType: "application/json",
+        headers: { "Content-Encoding": "gzip" },
+      });
+      const result = await comfy.models.run(MODEL, {}, { maxBytes: 20 });
+      expect(result.kind).toBe("json");
+      expect(result.data).toEqual({ ok: true });
+
+      // And the converse: a body declared well inside the cap that decodes
+      // past it is still refused, by the count rather than the header.
+      const large = gzipSync(Buffer.from(JSON.stringify({ caption: "a".repeat(10_000) })));
+      expect(large.byteLength).toBeLessThan(512);
+      server.state.respond = () => ({
+        status: 200,
+        body: large,
+        contentType: "application/json",
+        headers: { "Content-Encoding": "gzip" },
+      });
+      const err = (await comfy.models
+        .run(MODEL, {}, { maxBytes: 512 })
+        .catch((e: unknown) => e)) as ComfyError;
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("response_too_large");
+      expect(err.details?.maxBytes).toBe(512);
+      expect(err.details?.bytesRead).toBeGreaterThan(512);
+    });
+  });
+
+  it("still refuses on Content-Length when fetch does not decode the coding", async () => {
+    // `fetch` decodes a coding list only when every token is one it knows;
+    // any other token hands over the encoded bytes, which `Content-Length`
+    // then measures honestly. A bogus coding must not switch off the cheap
+    // pre-read refusal.
+    for (const encoding of ["x-unknown", "gzip, x-unknown", "identity", "identity, identity"]) {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = () => ({
+          status: 200,
+          body: "a".repeat(100),
+          contentType: "audio/mpeg",
+          headers: { "Content-Encoding": encoding },
+        });
+        const err = (await comfy.models
+          .run(MODEL, {}, { maxBytes: 20 })
+          .catch((e: unknown) => e)) as ComfyError;
+        expect(err, encoding).toBeInstanceOf(ComfyError);
+        expect(err.code, encoding).toBe("response_too_large");
+        expect(err.details?.contentLength, encoding).toBe(100);
+      });
+    }
+  });
+
   it("holds a body delivered as many small chunks without breaching on overhead", async () => {
     await withRouterStub(async (server) => {
       useStub(server);
@@ -1068,6 +1561,11 @@ describe("comfy.models.run response size cap", () => {
       TypeError,
     );
     await expect(comfy.models.run(MODEL, {}, { maxBytes: -1 })).rejects.toBeInstanceOf(TypeError);
+    // A fraction is no allocation size: unchecked, it fails inside the read as
+    // a cap breach advising a lower cap, which cannot fix it.
+    await expect(comfy.models.run(MODEL, {}, { maxBytes: 100.5 })).rejects.toBeInstanceOf(
+      TypeError,
+    );
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -1154,6 +1652,46 @@ describe("comfy.models.run response size cap", () => {
       expect(err).toBeInstanceOf(InsufficientCredits);
       expect(err.code).toBe("insufficient_credits");
       expect(err.httpStatus).toBe(402);
+    });
+  });
+
+  it("reads an error envelope past a small cap far enough to keep its body-only bucket", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      // No `X-Comfy-Error-Type`: the bucket and the per-field failures are in
+      // the body alone, so cutting it at a 64-byte result cap would leave an
+      // unparseable fragment and a bare `http_422`.
+      server.state.status = 422;
+      server.state.body = {
+        error_type: "invalid_input",
+        detail: [{ loc: ["body", "prompt"], msg: "m".repeat(2_000), type: "value_error" }],
+      };
+
+      const err = (await comfy.models
+        .run(MODEL, {}, { maxBytes: 64 })
+        .catch((e: unknown) => e)) as ComfyError;
+
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("invalid_input");
+      expect(err.httpStatus).toBe(422);
+      expect(err.details?.detail).toHaveLength(1);
+    });
+  });
+
+  it("reports a 202 as not finished rather than as a cap breach", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 202;
+      server.state.body = { request_id: "r", status: "IN_PROGRESS", padding: "p".repeat(2_000) };
+
+      const err = (await comfy.models
+        .run(MODEL, {}, { maxBytes: 16 })
+        .catch((e: unknown) => e)) as ComfyError;
+
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("unexpected_response");
+      expect(err.httpStatus).toBe(202);
+      expect(err.message).toContain("202 (accepted, not finished)");
     });
   });
 
@@ -1417,6 +1955,8 @@ describe("comfy.models.run collecting a generation under the same key", () => {
       // safe. A fresh key would dispatch, and bill, a second generation.
       expect(server.state.idempotencyKeys).toHaveLength(3);
       expect(new Set(server.state.idempotencyKeys).size).toBe(1);
+      // Router says so on the answer itself, and the SDK passes it on.
+      expect(result.replayed).toBe(true);
     });
   }, 20_000);
 
@@ -1434,6 +1974,46 @@ describe("comfy.models.run collecting a generation under the same key", () => {
       expect(result.data).toEqual({ images: [{ url: "https://example.invalid/out.png" }] });
       expect(server.state.requestCount).toBe(2);
       expect(new Set(server.state.idempotencyKeys).size).toBe(1);
+      expect(result.replayed).toBe(true);
+    });
+  }, 20_000);
+
+  it("hands back the collect pace, not just the key, when the collect budget runs out", async () => {
+    // A collect that dies on a dropped socket rather than on a status: Router
+    // named a pace on the 409 that started the collect and is STILL holding the
+    // generation, so the failure has to carry that pace as well as the key —
+    // otherwise the caller is told the server named none and has nothing to
+    // time a manual re-ask by. The sibling `request_timeout` branch already
+    // does this; the raw transport re-throw used to default `retryAfter` to
+    // `null` and drop it.
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.failTimes = 1;
+      server.state.failStatus = 409;
+      server.state.failErrorType = "concurrency_limit_exceeded";
+      server.state.failRetryAfter = "1";
+      server.state.idempotentReplayed = true;
+      // Ordered AFTER the 409, so the socket drops on the COLLECT attempt.
+      server.state.resetTimes = 1;
+      server.state.resetAfterFail = true;
+
+      const err = (await comfy.models
+        .run(
+          MODEL,
+          {},
+          {
+            idempotencyKey: "k-collect",
+            // Exactly the one paced re-ask fits; the transport failure that ends
+            // it lands with the collect budget already spent.
+            retry: { budgetMs: 60_000, baseDelayMs: 5, maxDelayMs: 10, collectBudgetMs: 1_000 },
+          },
+        )
+        .catch((e: unknown) => e)) as Error & Record<string, unknown>;
+
+      expect(err).toBeInstanceOf(TypeError); // the raw transport failure, not a status
+      expect(err.idempotencyKey).toBe("k-collect");
+      expect(err.retryAfter).toBe(1); // the pace Router named on the 409
+      expect(server.state.requestCount).toBe(2);
     });
   }, 20_000);
 
@@ -1456,6 +2036,7 @@ describe("comfy.models.run collecting a generation under the same key", () => {
       expect(result.requestId).toBe("6f1a1a6e-6a53-4a5f-9d3a-2b3b0a1f9c21");
       expect(server.state.requestCount).toBe(2);
       expect(new Set(server.state.idempotencyKeys).size).toBe(1);
+      expect(result.replayed).toBe(true);
       // Backoff pacing (milliseconds), not the second the header did not name.
       expect(Date.now() - started).toBeLessThan(500);
     });
@@ -1487,6 +2068,7 @@ describe("comfy.models.run collecting a generation under the same key", () => {
       expect(result.data).toEqual({ images: [{ url: "https://example.invalid/out.png" }] });
       expect(server.state.requestCount).toBe(3);
       expect(new Set(server.state.idempotencyKeys).size).toBe(1);
+      expect(result.replayed).toBe(true);
     });
   }, 20_000);
 
@@ -1669,6 +2251,44 @@ describe("comfy.models.run cancellation", () => {
     });
   }, 10_000);
 
+  it("gives concurrent runs sharing one AbortController their OWN key", async () => {
+    // `fetch` rejects with `signal.reason`, and `AbortSignal.any` propagates the
+    // source signal's reason OBJECT — so both of these calls reject with one and
+    // the same `DOMException`. Stamping it in place would let whichever call got
+    // there first decide the key BOTH callers then read, and a manual collect
+    // under someone else's key re-asks for someone else's generation while your
+    // own stays uncollectable.
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.hang = true;
+      const controller = new AbortController();
+      const first = comfy.models.run(
+        MODEL,
+        {},
+        { signal: controller.signal, idempotencyKey: "k-one" },
+      );
+      const second = comfy.models.run(
+        MODEL,
+        {},
+        { signal: controller.signal, idempotencyKey: "k-two" },
+      );
+      await waitFor(() => server.state.requestCount === 2);
+      controller.abort();
+
+      const [a, b] = (await Promise.all([
+        first.catch((e: unknown) => e),
+        second.catch((e: unknown) => e),
+      ])) as (Error & Record<string, unknown>)[];
+
+      expect(a.name).toBe("AbortError");
+      expect(b.name).toBe("AbortError");
+      expect(a.idempotencyKey).toBe("k-one");
+      expect(b.idempotencyKey).toBe("k-two");
+      // And the caller's controller is left exactly as they built it.
+      expect((controller.signal.reason as Record<string, unknown>).idempotencyKey).toBeUndefined();
+    });
+  }, 10_000);
+
   it("stops the retry loop mid-backoff instead of letting the next attempt go out", async () => {
     await withRouterStub(async (server) => {
       useStub(server);
@@ -1735,13 +2355,152 @@ describe("comfy.models.run argument validation", () => {
   });
 });
 
+describe("refusalSubject on models.run", () => {
+  const FAST = { budgetMs: 5_000, baseDelayMs: 5, maxDelayMs: 20 };
+
+  /** Run once against a scripted `content_policy_violation` 400 and return
+   * what it threw. */
+  async function refusal(
+    headers: Record<string, string | string[]>,
+    body: Record<string, unknown>,
+  ): Promise<ComfyError> {
+    return withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = () => ({
+        status: 400,
+        errorType: "content_policy_violation",
+        headers,
+        body: { detail: "refused by the provider's policy", ...body },
+      });
+      const err = (await comfy.models
+        .run(MODEL, {}, { retry: FAST })
+        .catch((e: unknown) => e)) as ComfyError;
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("content_policy_violation");
+      return err;
+    });
+  }
+
+  it("reads the subject off X-Comfy-Refusal-Subject", async () => {
+    const err = await refusal(
+      { "X-Comfy-Refusal-Subject": "output_audio" },
+      { error_type: "content_policy_violation" },
+    );
+    expect(err.refusalSubject).toBe("output_audio");
+  });
+
+  it("prefers the header when the header and the body disagree", async () => {
+    const err = await refusal(
+      { "X-Comfy-Refusal-Subject": "input_image" },
+      { refusal_subject: "output_text" },
+    );
+    expect(err.refusalSubject).toBe("input_image");
+  });
+
+  it("falls back to the body's refusal_subject when the header is absent", async () => {
+    const err = await refusal({}, { refusal_subject: "input_text" });
+    expect(err.refusalSubject).toBe("input_text");
+  });
+
+  it("is null when neither the header nor the body names one", async () => {
+    const err = await refusal({}, { error_type: "content_policy_violation" });
+    expect(err.refusalSubject).toBeNull();
+  });
+
+  it("treats a blank header as absent, so the body still answers", async () => {
+    const fromBody = await refusal(
+      { "X-Comfy-Refusal-Subject": "   " },
+      { refusal_subject: "output_video" },
+    );
+    expect(fromBody.refusalSubject).toBe("output_video");
+
+    const neither = await refusal({ "X-Comfy-Refusal-Subject": "" }, {});
+    expect(neither.refusalSubject).toBeNull();
+  });
+
+  it("is null for a repeated header, which names two subjects rather than one", async () => {
+    // Two real header lines: `Headers.get` joins them as "input_image, output_text".
+    const err = await refusal({ "X-Comfy-Refusal-Subject": ["input_image", "output_text"] }, {});
+    expect(err.refusalSubject).toBeNull();
+  });
+
+  it("names the subject when a repeated header repeats the same one", async () => {
+    // A proxy re-adding the origin's header: "output_audio, output_audio".
+    const err = await refusal({ "X-Comfy-Refusal-Subject": ["output_audio", "output_audio"] }, {});
+    expect(err.refusalSubject).toBe("output_audio");
+  });
+
+  it("is null for a body value that is not a string", async () => {
+    const err = await refusal({}, { refusal_subject: 3 });
+    expect(err.refusalSubject).toBeNull();
+  });
+
+  it("passes an unknown but well-formed subject through unchanged", async () => {
+    const err = await refusal({ "X-Comfy-Refusal-Subject": "input_3d_mesh" }, {});
+    expect(err.refusalSubject).toBe("input_3d_mesh");
+  });
+
+  it("stays null on the 422 detail[] validation shape", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = () => ({
+        status: 422,
+        errorType: "invalid_input",
+        body: { detail: [{ loc: ["body", "prompt"], msg: "field required", type: "missing" }] },
+      });
+      const err = (await comfy.models
+        .run(MODEL, {}, { retry: FAST })
+        .catch((e: unknown) => e)) as ComfyError;
+      expect(err.code).toBe("invalid_input");
+      expect(err.refusalSubject).toBeNull();
+    });
+  });
+
+  it("stays a ComfyError, subject intact, when the bucket names an Object.prototype key", async () => {
+    for (const errorType of ["constructor", "toString", "__proto__"]) {
+      const err = await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = () => ({
+          status: 400,
+          errorType,
+          headers: { "X-Comfy-Refusal-Subject": "output_audio" },
+          body: { detail: "refused" },
+        });
+        return (await comfy.models
+          .run(MODEL, {}, { retry: FAST })
+          .catch((e: unknown) => e)) as ComfyError;
+      });
+      expect(err, errorType).toBeInstanceOf(ComfyError);
+      expect(err.code, errorType).toBe(errorType);
+      expect(err.refusalSubject, errorType).toBe("output_audio");
+    }
+  });
+
+  it("is present, and null, on a models.schema() or models.list() failure", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 401;
+      server.state.errorType = "unauthorized";
+      server.state.body = { detail: "bad key", error_type: "unauthorized" };
+
+      const fromSchema = (await comfy.models.schema(MODEL).catch((e: unknown) => e)) as ComfyError;
+      expect(fromSchema.refusalSubject).toBeNull();
+
+      const fromList = (await comfy.models
+        .list()
+        .page()
+        .catch((e: unknown) => e)) as ComfyError;
+      expect(fromList.refusalSubject).toBeNull();
+    });
+  });
+});
+
 describe("parseDroppedParams", () => {
   it("reads the header as JSON, because a comma split would shred its own example", () => {
-    // The spec describes this header as "a JSON array of strings" while
-    // declaring `schema: {type: array}` — OpenAPI's comma-delimited form. Its
-    // own example entry settles which is right: it CONTAINS a comma, so the
-    // comma-delimited reading tears one meaningful disclosure into two
-    // meaningless fragments.
+    // The spec declares this header as a single JSON-encoded string precisely
+    // because its entries carry commas of their own — the example entry below
+    // CONTAINS one — so the parser has to JSON-decode it. A comma split would
+    // tear that one meaningful disclosure into two meaningless fragments.
     const entry = "moderation (fal applies its own, non-configurable safety filtering)";
     expect(parseDroppedParams(JSON.stringify([entry]))).toEqual([entry]);
     expect(parseDroppedParams(JSON.stringify([]))).toEqual([]);

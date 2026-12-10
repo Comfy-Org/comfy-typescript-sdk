@@ -31,22 +31,52 @@ export const PYTHON_SOURCE_FILES = {
   exceptions: "src/comfy_sdk/exceptions.py",
   packageInit: "src/comfy_sdk/__init__.py",
   retry: "src/comfy_sdk/retry.py",
+  client: "src/comfy_sdk/client.py",
 };
+
+/** The Python resolver whose order the class client here has to match. */
+export const PYTHON_API_KEY_RESOLVER = "_resolve_api_key";
 
 /** The two `models` namespace classes: the sync client's, then the async client's. */
 export const PYTHON_MODELS_CLASSES = ["Models", "AsyncModels"];
 
 /**
- * Public classes that live in `models.py` but are NOT part of the models-method
- * surface: result/value types the namespace methods return, not namespaces with
- * operations of their own. `RouterRunResult` is the run's response object -- the
- * Python twin of this SDK's `RunResult` type, which the parity check likewise
- * tracks as a returned shape rather than a method surface. Listing them here is
- * what keeps the unrecognized-class guard in `extractModelsMethods` a hard
- * failure for a genuinely new *namespace* class while not misreading a result
- * type as one.
+ * Public classes in `models.py` that are DATA, not a namespace surface.
+ *
+ * The unknown-class guard in {@link extractModelsMethods} exists to catch a
+ * third namespace appearing — a surface this check would otherwise quietly not
+ * look at. A result envelope is not that: `RouterRunResult` is what
+ * `Models.run_detailed` returns, a record of what Router disclosed about a run
+ * (serving provider, dropped params, replay, credits), and it carries no
+ * methods to compare. Listing it here says "recognized, and deliberately not a
+ * method surface" rather than weakening the guard for everything.
+ *
+ * Its TypeScript counterpart is the `{ data, requestId }` envelope
+ * `comfy.models.run` already returns — the `result-envelope` asymmetry
+ * declared in `src/sdk/surface-parity.test.ts`.
+ *
+ * Kept honest by {@link extractModelsMethods}, which fails on an entry the
+ * Python module no longer defines, so this list cannot rot into a blanket
+ * exemption any more than the parity test's allowlist can.
  */
-export const PYTHON_MODELS_RESULT_CLASSES = ["RouterRunResult"];
+export const PYTHON_MODELS_DATA_CLASSES = ["RouterRunResult"];
+
+/**
+ * Public classes `exceptions.py` supplies that are VALUE TYPES, not errors.
+ *
+ * The module publishes `FailureCategory`, the enum a `JobFailed` carries as its
+ * `category`, next to the errors. The TypeScript SDK spells the same thing as a
+ * string-literal union type, which has no runtime export to compare against.
+ *
+ * Named rather than recognized by shape (an `Enum` base, say): a shape has to
+ * survive `StrEnum`, aliased imports, multiline bases and a move to a sibling
+ * module, and where it misfires it drops a real error class silently. A new
+ * value type that is not listed here fails the parity test by name instead.
+ *
+ * Kept honest by {@link extractExportedErrorClasses}, which fails on an entry
+ * the Python root no longer publishes through `exceptions.py`.
+ */
+export const PYTHON_EXCEPTIONS_VALUE_TYPES = ["FailureCategory"];
 
 class ExtractionError extends Error {}
 
@@ -72,6 +102,26 @@ function classBody(source, className) {
   for (let i = start + 1; i < lines.length; i += 1) {
     const line = lines[i];
     if (line.trim() !== "" && !/^\s/.test(line)) break;
+    body.push(line);
+  }
+  return body;
+}
+
+/**
+ * The lines of a top-level `def <name>` body, or `null` if there is no such
+ * function. Ends the same way {@link classBody} does — at the next line that
+ * starts in column 0 with something other than whitespace.
+ */
+function functionBody(source, functionName) {
+  const lines = source.split("\n");
+  const start = lines.findIndex((line) => new RegExp(`^def ${functionName}\\b`).test(line));
+  if (start === -1) return null;
+
+  const body = [];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    // A comment at column 0 is valid inside a body; only code ends it.
+    if (line.trim() !== "" && !/^\s/.test(line) && !line.startsWith("#")) break;
     body.push(line);
   }
   return body;
@@ -126,16 +176,26 @@ function publicMethods(body) {
  */
 export function extractModelsMethods(source) {
   const declared = [...source.matchAll(/^class\s+([A-Za-z]\w*)\s*[(:]/gm)].map((m) => m[1]);
-  const unknown = declared.filter(
-    (name) => !PYTHON_MODELS_CLASSES.includes(name) && !PYTHON_MODELS_RESULT_CLASSES.includes(name),
-  );
+  const known = [...PYTHON_MODELS_CLASSES, ...PYTHON_MODELS_DATA_CLASSES];
+  const unknown = declared.filter((name) => !known.includes(name));
   if (unknown.length > 0) {
     fail(
       `${PYTHON_SOURCE_FILES.models}: unrecognized public class(es) ${unknown.join(", ")}. ` +
         "If one of them is part of the `models` namespace surface, add it to " +
-        "PYTHON_MODELS_CLASSES; if it is a result/value type the methods return, add it to " +
-        "PYTHON_MODELS_RESULT_CLASSES (and declare any intentional asymmetry in " +
-        "src/sdk/surface-parity.test.ts).",
+        "PYTHON_MODELS_CLASSES; if it is a result or data type with no methods to " +
+        "compare, add it to PYTHON_MODELS_DATA_CLASSES (and declare any intentional " +
+        "asymmetry in src/sdk/surface-parity.test.ts).",
+    );
+  }
+
+  // A data class that no longer exists is rot, not tolerance: the entry would
+  // go on excusing a name nothing declares and hide the next real one.
+  const goneDataClasses = PYTHON_MODELS_DATA_CLASSES.filter((name) => !declared.includes(name));
+  if (goneDataClasses.length > 0) {
+    fail(
+      `${PYTHON_SOURCE_FILES.models}: PYTHON_MODELS_DATA_CLASSES names ` +
+        `${goneDataClasses.join(", ")}, which the module no longer defines. Delete the ` +
+        "entry rather than leaving it to excuse a class that is gone.",
     );
   }
 
@@ -324,6 +384,223 @@ export function extractRetryPolicyFields(source) {
   return fields;
 }
 
+/**
+ * How the Python client resolves its API key: the two environment variable
+ * names, the Comfy Cloud base URL, the order the sources are tried in, the
+ * error raised when they are exhausted against Comfy Cloud, and whether an
+ * unresolved key stays legal off it.
+ *
+ * A BEHAVIOUR rather than a name, like the status fallback table: the two SDKs
+ * can spell every symbol identically and still disagree about the single most
+ * common first line of code. `new Comfy()` reading no environment while
+ * `comfy_sdk.Comfy()` reads `COMFY_API_KEY` is precisely the drift this
+ * records, so the parity test can derive the same facts from this SDK by
+ * CONSTRUCTING clients and compare the two.
+ *
+ * The shapes read here are the resolver's contract rather than incidental
+ * formatting — the candidate sequence IS the documented precedence, and the
+ * cloud-guarded raise IS the "Comfy Cloud always requires a key" rule.
+ *
+ * `src/sdk/surface-parity.test.ts` compares each field against this SDK's
+ * constants and its live constructions ("credential resolution").
+ */
+export function extractCredentialResolution(source) {
+  const constant = (name) => {
+    const match = new RegExp(`^${name}\\s*(?::[^=\\n]+)?=\\s*"([^"]+)"`, "m").exec(source);
+    if (!match) {
+      fail(`${PYTHON_SOURCE_FILES.client}: no \`${name}\` string constant found.`);
+    }
+    return match[1];
+  };
+
+  const body = functionBody(source, PYTHON_API_KEY_RESOLVER);
+  if (body === null) {
+    fail(`${PYTHON_SOURCE_FILES.client}: no \`def ${PYTHON_API_KEY_RESOLVER}\` found.`);
+  }
+  const text = body.join("\n");
+
+  // `for candidate in (explicit, os.environ.get(API_KEY_ENV_VAR)):` — the
+  // tuple's order is the precedence, so it is read rather than assumed.
+  // The opening is found by regex and the closing by a depth scan, so a
+  // candidate with nested calls (`os.environ.get(VAR, default())`) is one
+  // candidate rather than a truncated tuple. Anchored to a statement line, so
+  // a commented-out loop or a prose mention is not read as the live one.
+  const opening = /^[ \t]*for\s+\w+\s+in\s+\(/m.exec(text);
+  const close = opening ? matchingClose(text, opening.index + opening[0].length) : -1;
+  const sequence =
+    close !== -1 && /^\)\s*:/.test(text.slice(close))
+      ? [null, text.slice(opening.index + opening[0].length, close)]
+      : null;
+  if (!sequence) {
+    fail(
+      `${PYTHON_SOURCE_FILES.client}: \`${PYTHON_API_KEY_RESOLVER}\` declares no ` +
+        "`for ... in (...)` candidate sequence. That tuple IS the documented precedence; " +
+        "an unread one would let the two SDKs try their sources in different orders.",
+    );
+  }
+  const order = splitTopLevel(sequence[1])
+    .map((expr) => expr.trim())
+    .filter(Boolean)
+    .map((expr) => {
+      if (expr === "explicit") return "explicit";
+      // The exact constant, as the first argument: a substring match would
+      // read `LEGACY_API_KEY_ENV_VAR` as the same source.
+      if (/^os\.environ\.get\(\s*API_KEY_ENV_VAR\s*[,)]/.test(expr)) return "environment";
+      fail(
+        `${PYTHON_SOURCE_FILES.client}: \`${PYTHON_API_KEY_RESOLVER}\` tries an unrecognized ` +
+          `credential source \`${expr}\`. Teach this extractor what it is — a source it cannot ` +
+          "name is a source the parity check cannot compare.",
+      );
+      return expr;
+    });
+  if (order.length < 2) {
+    fail(
+      `${PYTHON_SOURCE_FILES.client}: \`${PYTHON_API_KEY_RESOLVER}\` yielded ${String(order.length)} ` +
+        "credential source(s). Fewer than two is a broken extraction, not a precedence.",
+    );
+  }
+  if (new Set(order).size !== order.length) {
+    fail(
+      `${PYTHON_SOURCE_FILES.client}: \`${PYTHON_API_KEY_RESOLVER}\` tries the same credential ` +
+        `source twice (${order.join(", ")}). Teach this extractor to tell them apart — two ` +
+        "sources read as one kind would claim a parity the check never verified.",
+    );
+  }
+
+  if (!/raise\s+\w+\(/.test(text)) {
+    fail(
+      `${PYTHON_SOURCE_FILES.client}: \`${PYTHON_API_KEY_RESOLVER}\` raises nothing. Comfy ` +
+        "Cloud always requires a key, so exhausting every source there is a local error.",
+    );
+  }
+  // The raise that counts is the one INSIDE the `if _same_deployment(...):`
+  // block — not merely the first one after some mention of the check. A
+  // negated guard (`if not ...`), a mention in a comment or docstring, or an
+  // earlier type-check raise would otherwise read as the cloud-guarded error.
+  const raise = cloudGuardedRaise(text);
+  if (!raise) {
+    fail(
+      `${PYTHON_SOURCE_FILES.client}: \`${PYTHON_API_KEY_RESOLVER}\` does not guard its raise ` +
+        "with a Comfy Cloud check. An unguarded one would make a keyless self-hosted " +
+        "deployment an error, which is the flow both SDKs promise to keep working.",
+    );
+  }
+  if (!/return\s+None\s*$/.test(text.trimEnd())) {
+    fail(
+      `${PYTHON_SOURCE_FILES.client}: \`${PYTHON_API_KEY_RESOLVER}\` does not end by returning ` +
+        "`None`. Off Comfy Cloud an unresolved key means `send no credentials`, and a " +
+        "resolver that stopped saying so would be a divergence this check must see.",
+    );
+  }
+
+  return {
+    resolver: PYTHON_API_KEY_RESOLVER,
+    apiKeyEnvVar: constant("API_KEY_ENV_VAR"),
+    baseUrlEnvVar: constant("BASE_URL_ENV_VAR"),
+    cloudBaseUrl: constant("COMFY_CLOUD_BASE_URL"),
+    order,
+    missingKeyError: raise[1],
+  };
+}
+
+/**
+ * The `raise X(` directly inside an `if _same_deployment(..., COMFY_CLOUD_BASE_URL):`
+ * block, or null.
+ *
+ * The call's close is found by depth (so `base_url.rstrip("/")` is one
+ * argument) and the header may carry a trailing comment, but nothing else: a
+ * condition extended with `and ...` no longer means "on Comfy Cloud". The
+ * guard must also sit at the resolver body's own indentation: one nested
+ * under a further condition (`if strict_mode:`) only fires under that
+ * condition, so Cloud could still fall through to `return None`.
+ */
+function cloudGuardedRaise(text) {
+  const bodyIndent = directIndent(text);
+  for (const header of text.matchAll(/^([ \t]*)if\s+_same_deployment\(/gm)) {
+    if (header[1].length !== bodyIndent) continue;
+    const argsStart = header.index + header[0].length;
+    const close = matchingClose(text, argsStart);
+    if (close === -1) continue;
+    if (!text.slice(argsStart, close).includes("COMFY_CLOUD_BASE_URL")) continue;
+    const tail = /^\)\s*:[ \t]*(?:#[^\n]*)?(?:\n|$)/.exec(text.slice(close));
+    if (!tail) continue;
+    const raise = guardedRaise(text.slice(close + tail[0].length), header[1]);
+    if (raise) return raise;
+  }
+  return null;
+}
+
+/**
+ * The indentation of the first code line in `text` — a function body's own
+ * statement level — or -1 if it has none. Blank and comment lines are skipped.
+ */
+function directIndent(text) {
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    return /^[ \t]*/.exec(line)[0].length;
+  }
+  return -1;
+}
+
+/**
+ * The first `raise X(` at the direct indentation of the block that follows an
+ * `if` indented by `indent`, or null. Blank and comment lines are skipped, as
+ * Python does; the block ends at the first other line indented no deeper than
+ * the `if`. A raise nested under a further condition inside the block only
+ * fires under that condition too, so it does not count.
+ */
+function guardedRaise(rest, indent) {
+  let blockIndent = null;
+  for (const line of rest.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const lineIndent = /^[ \t]*/.exec(line)[0];
+    if (lineIndent.length <= indent.length) return null;
+    blockIndent ??= lineIndent.length;
+    if (lineIndent.length !== blockIndent) continue;
+    const raise = /^\s*raise\s+(\w+)\(/.exec(line);
+    if (raise) return raise;
+  }
+  return null;
+}
+
+/**
+ * The index of the bracket closing the one opened just before `start`, or -1
+ * if it never closes. The same depth tracking as {@link splitTopLevel}.
+ */
+function matchingClose(text, start) {
+  let depth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    const char = text[i];
+    if (char === "(" || char === "[") depth += 1;
+    else if (char === ")" || char === "]") {
+      if (depth === 0) return i;
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
+/** Split a Python tuple's text on its own commas, ignoring nested calls. */
+function splitTopLevel(text) {
+  const parts = [];
+  let depth = 0;
+  let current = "";
+  for (const char of text) {
+    if (char === "(" || char === "[") depth += 1;
+    else if (char === ")" || char === "]") depth -= 1;
+    if (char === "," && depth === 0) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  parts.push(current);
+  return parts;
+}
+
 /** The names in a module's `__all__`, in declaration order. */
 function dunderAll(source, file) {
   const block = /^__all__[^=]*=\s*\[([\s\S]*?)^\]/m.exec(source);
@@ -333,56 +610,74 @@ function dunderAll(source, file) {
   return names;
 }
 
-/** Names imported by each `from <module> import ...` in a source file, keyed by module. */
-function importsBySourceModule(source) {
-  const byModule = new Map();
-  for (const [, module, body] of source.matchAll(
-    /^from\s+([.\w]+)\s+import\s+(\([\s\S]*?\)|[^\n]+)/gm,
-  )) {
-    const set = byModule.get(module) ?? new Set();
-    for (const [name] of body.matchAll(/[A-Za-z_]\w*/g)) set.add(name);
-    byModule.set(module, set);
+/**
+ * Public names a module re-exports through a RELATIVE import.
+ *
+ * `exceptions.py` is the root's supplier of error names, and it supplies some
+ * of them without defining them: `ComfyError` comes from `._errors`, and
+ * `Forbidden` / `InsufficientCredits` / `Unauthorized` / `RouterError` from
+ * `.router_exceptions`, which is how the Python SDK made the two modules share
+ * ONE class object per name instead of two classes wearing one name.
+ *
+ * Reading only `class` statements missed all of those the day they moved, and
+ * the miss did not read as a broken extraction — it read as "the Python root
+ * dropped four error classes", which the parity test then reported as this SDK
+ * leading. A false divergence is worse than a loud failure: it is the shape a
+ * real one would take.
+ *
+ * Relative imports only. `from comfy_low...` reaches into the low-level
+ * package for machinery (`ApiError`, `JobError`) that the SDK root does not
+ * publish, and the `__all__` intersection below would drop those anyway — but
+ * scoping to the SDK's own modules says so in the extraction rather than
+ * relying on a filter downstream. Underscore-prefixed names are private.
+ */
+function relativeReexports(source) {
+  const names = [];
+  for (const [, block] of source.matchAll(/^from \.[\w.]*\s*import\s+\(([\s\S]*?)^\)/gm)) {
+    names.push(...block.split(","));
   }
-  return byModule;
+  for (const [, line] of source.matchAll(/^from \.[\w.]*\s*import\s+([^(\n]+)$/gm)) {
+    names.push(...line.split(","));
+  }
+  return names.map((name) => name.trim()).filter((name) => /^[A-Za-z]\w*$/.test(name));
 }
 
 /**
- * Error classes the package root re-exports.
+ * Error classes the package root re-exports — the names `comfy_sdk.__all__`
+ * publishes that `comfy_sdk/exceptions.py` supplies, whether by defining them
+ * or by re-exporting them from a sibling module (see {@link relativeReexports}),
+ * less the value types named in {@link PYTHON_EXCEPTIONS_VALUE_TYPES}.
  *
- * Both SDKs flatten the *exceptions module*'s error classes onto the package
- * root and keep the router error hierarchy under a namespace
- * (`comfy_sdk.router_exceptions` / `routerErrors`). The one crossover is the
- * names the exceptions module deliberately re-exports so a single `except` /
- * `catch` works against either import: the base error (`ComfyError`) and the
- * three names shared with the workflow-API exceptions (`Forbidden`,
- * `InsufficientCredits`, `Unauthorized`). The router base and the cancel-route
- * classes stay namespaced even though the root `__all__` lists them.
- *
- * `exceptions.py` used to *define* all of these as `class` statements, so the
- * old rule — classes defined here, intersected with the root `__all__` —
- * captured them. It now *imports* the base and the crossover names (from
- * `._errors` and `.router_exceptions`) and re-exports them, so the rule reads
- * what it defines and what it re-imports:
- *   - a class defined in `exceptions.py`            -> a workflow-API exception
- *   - a name imported from `._errors`               -> the base error
- *   - a router class imported from `.router_exceptions`, other than the router
- *     base -> a crossover name
+ * The router errors are NOT categorically excluded, and the note that used to
+ * say so is why this needed fixing. The Python SDK now flattens the shared
+ * buckets — `Forbidden`, `InsufficientCredits`, `Unauthorized`, plus
+ * `RouterError` itself — into its root through this module. The TypeScript SDK
+ * keeps them in a `routerErrors` namespace instead; that divergence is real,
+ * and it belongs in the asymmetry allowlist in `src/sdk/surface-parity.test.ts`
+ * where a reviewer can see it, not hidden in an extractor that cannot look.
  */
-export function extractExportedErrorClasses(exceptionsSource, initSource, routerErrorClasses) {
+export function extractExportedErrorClasses(exceptionsSource, initSource) {
   const defined = [...exceptionsSource.matchAll(/^class\s+(\w+)\s*\(/gm)].map((m) => m[1]);
-  if (defined.length === 0) fail(`${PYTHON_SOURCE_FILES.exceptions}: no classes found.`);
+  const supplied = new Set([...defined, ...relativeReexports(exceptionsSource)]);
+  if (supplied.size === 0) {
+    fail(`${PYTHON_SOURCE_FILES.exceptions}: no classes defined or re-exported.`);
+  }
 
-  const imports = importsBySourceModule(exceptionsSource);
-  const fromBase = imports.get("._errors") ?? new Set();
-  const fromRouter = imports.get(".router_exceptions") ?? new Set();
-  const routerBase = routerErrorClasses[0]; // `RouterError` — stays namespaced.
-  const crossover = routerErrorClasses.filter(
-    (name) => name !== routerBase && fromRouter.has(name),
-  );
-
-  const surface = new Set([...defined, ...fromBase, ...crossover]);
   const exported = new Set(dunderAll(initSource, PYTHON_SOURCE_FILES.packageInit));
-  const names = [...surface].filter((name) => exported.has(name)).sort();
+  const published = [...supplied].filter((name) => exported.has(name));
+
+  // Same rot rule as PYTHON_MODELS_DATA_CLASSES: an entry that excludes nothing
+  // would go on excusing the name, and hide the day it comes back as an error.
+  const goneValueTypes = PYTHON_EXCEPTIONS_VALUE_TYPES.filter((name) => !published.includes(name));
+  if (goneValueTypes.length > 0) {
+    fail(
+      `${PYTHON_SOURCE_FILES.exceptions}: PYTHON_EXCEPTIONS_VALUE_TYPES names ` +
+        `${goneValueTypes.join(", ")}, which the package root no longer publishes through ` +
+        "this module. Delete the entry rather than leaving it to excuse a name that is gone.",
+    );
+  }
+
+  const names = published.filter((name) => !PYTHON_EXCEPTIONS_VALUE_TYPES.includes(name)).sort();
   if (names.length === 0) {
     fail(
       `${PYTHON_SOURCE_FILES.exceptions}: none of its error classes appear in ` +
@@ -393,7 +688,7 @@ export function extractExportedErrorClasses(exceptionsSource, initSource, router
 }
 
 /**
- * Build the whole manifest from the four Python source files.
+ * Build the whole manifest from the Python source files.
  *
  * `sources` is keyed by the keys of {@link PYTHON_SOURCE_FILES}.
  */
@@ -413,11 +708,8 @@ export function extractPythonSurface(sources, { repo, ref }) {
     routerErrorTypes: routerErrors.errorTypes,
     routerErrorTypeOrder: routerErrors.errorTypeOrder,
     routerErrorTypeByStatus: extractErrorTypeByStatus(sources.routerExceptions),
-    exportedErrorClasses: extractExportedErrorClasses(
-      sources.exceptions,
-      sources.packageInit,
-      routerErrors.classes,
-    ),
+    exportedErrorClasses: extractExportedErrorClasses(sources.exceptions, sources.packageInit),
     retryPolicyFields: extractRetryPolicyFields(sources.retry),
+    credentialResolution: extractCredentialResolution(sources.client),
   };
 }

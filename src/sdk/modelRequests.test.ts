@@ -8,7 +8,12 @@
  * module-evaluation time, so this import order is the one that would surface a
  * temporal-dead-zone regression if either side grew a `const` the other reads.
  */
-import { RequestHandle, nextPollDelayMs, MAX_RETRY_AFTER_MS } from "./modelRequests.js";
+import {
+  costEstimateOf,
+  RequestHandle,
+  nextPollDelayMs,
+  MAX_RETRY_AFTER_MS,
+} from "./modelRequests.js";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -17,7 +22,14 @@ import {
   RouterStubServer,
   withRouterStub,
 } from "../../test/support/router-stub-server.js";
-import { comfy, ComfyError, config, CREDENTIALS_ENV_VAR, MissingCredentials } from "./index.js";
+import {
+  comfy,
+  ComfyError,
+  config,
+  CREDENTIALS_ENV_VAR,
+  DEFAULT_MAX_RESPONSE_BYTES,
+  MissingCredentials,
+} from "./index.js";
 import * as routerErrors from "./routerErrors.js";
 
 const CREDENTIAL = "comfyui-test-credential";
@@ -49,16 +61,26 @@ function useStub(server: RouterStubServer): void {
  * the next entry of `statuses` and repeats the last one once they run out; the
  * result route answers `result`; the cancel answers `202`. `extra` overrides
  * any of that per request.
+ *
+ * `estimate` is the submit acceptance's cost quote, sent verbatim when given
+ * and OMITTED by default — a server with the estimate switched off sends no
+ * key at all, which is the shape every other test here wants.
+ * `submitHeaders` rides on that same acceptance.
  */
 function queueScript(options: {
   statuses: Record<string, unknown>[];
   result?: unknown;
   statusHeaders?: Record<string, string>;
+  resultHeaders?: Record<string, string>;
+  estimate?: unknown;
+  submitHeaders?: Record<string, string>;
 }) {
   let polls = 0;
   return (request: RecordedRequest) => {
     if (request.method === "POST" && request.path === SUBMIT_PATH) {
-      return { status: 201, body: { request_id: REQUEST_ID, status: "IN_QUEUE" } };
+      const body: Record<string, unknown> = { request_id: REQUEST_ID, status: "IN_QUEUE" };
+      if ("estimate" in options) body.estimate = options.estimate;
+      return { status: 201, body, headers: options.submitHeaders };
     }
     if (request.method === "GET" && request.path === STATUS_PATH) {
       const index = Math.min(polls, options.statuses.length - 1);
@@ -70,7 +92,7 @@ function queueScript(options: {
       };
     }
     if (request.method === "GET" && request.path === REQUEST_PATH) {
-      return { status: 200, body: options.result ?? PAYLOAD };
+      return { status: 200, body: options.result ?? PAYLOAD, headers: options.resultHeaders };
     }
     if (request.method === "PUT" && request.path === CANCEL_PATH) {
       return { status: 202, body: { request_id: REQUEST_ID, status: "CANCELLATION_REQUESTED" } };
@@ -233,6 +255,565 @@ describe("comfy.models.submit", () => {
       ).rejects.toBeInstanceOf(TypeError);
     }
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("RequestHandle.estimate", () => {
+  const BASE = {
+    currency: "USD",
+    provider: "bfl",
+    model: MODEL,
+    pricing_as_of: "2026-10-01T12:00:00Z",
+  };
+
+  async function submitWith(
+    estimate: unknown,
+    submitHeaders?: Record<string, string>,
+  ): Promise<RequestHandle> {
+    return await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = queueScript({ statuses: [DONE], estimate, submitHeaders });
+      return await comfy.models.submit(MODEL, { prompt: "a cat" });
+    });
+  }
+
+  it("reads an exact quote, keeping the dollar figure as a string", async () => {
+    const wire = {
+      ...BASE,
+      source: "exact",
+      amount: "0.04",
+      amount_cents: 4,
+      credits: 8.44,
+    };
+    const handle = await submitWith(wire);
+    expect(handle.estimate).toEqual({
+      source: "exact",
+      isExact: true,
+      isEstimated: false,
+      isFree: false,
+      isUnknown: false,
+      currency: "USD",
+      provider: "bfl",
+      model: MODEL,
+      pricingAsOf: "2026-10-01T12:00:00Z",
+      amount: "0.04",
+      minAmount: null,
+      maxAmount: null,
+      amountCents: 4,
+      minAmountCents: null,
+      maxAmountCents: null,
+      credits: 8.44,
+      reason: null,
+      raw: wire,
+    });
+    expect(Object.isFrozen(handle.estimate)).toBe(true);
+  });
+
+  it("reads an estimated quote as a range with no amount", async () => {
+    const handle = await submitWith({
+      ...BASE,
+      source: "estimated",
+      min_amount: "0.00000001",
+      max_amount: "0.12",
+      min_amount_cents: 0.000001,
+      max_amount_cents: 12,
+    });
+    expect(handle.estimate).toMatchObject({
+      source: "estimated",
+      isExact: false,
+      isEstimated: true,
+      isFree: false,
+      isUnknown: false,
+      amount: null,
+      minAmount: "0.00000001",
+      maxAmount: "0.12",
+      minAmountCents: 0.000001,
+      maxAmountCents: 12,
+    });
+  });
+
+  it("compares an estimated range's bounds as exact decimals, not as written", async () => {
+    // Equal bounds are a range of one figure; a longer string is not a larger
+    // one; and trailing or leading zeros do not move a figure.
+    for (const [min, max] of [
+      ["0.1", "0.10"],
+      ["0.10", "0.1"],
+      ["9.99999999", "10"],
+      ["010", "10.5"],
+      ["0.1", "0.100000001"],
+      [`0.${"0".repeat(100_000)}1`, "0.1"],
+    ]) {
+      const handle = await submitWith({
+        ...BASE,
+        source: "estimated",
+        min_amount: min,
+        max_amount: max,
+      });
+      expect(handle.estimate, `${min}–${max}`).toMatchObject({
+        isEstimated: true,
+        minAmount: min,
+        maxAmount: max,
+      });
+    }
+  });
+
+  it("accepts cents that restate their dollar figure up to Router's eighth decimal", async () => {
+    // The cents are unrounded, the dollars rounded to eight decimals with the
+    // trailing zeros dropped — and a sub-cent charge rounded up rather than
+    // shown as "0".
+    for (const [dollars, cents] of [
+      ["0.07", 7],
+      ["0.12345678", 12.3456784],
+      ["0.00000001", 0.0000004],
+      ["0.070000000000000000", 7],
+    ] as const) {
+      const handle = await submitWith({
+        ...BASE,
+        source: "estimated",
+        min_amount: dollars,
+        max_amount: dollars,
+        min_amount_cents: cents,
+        max_amount_cents: cents,
+      });
+      expect(handle.estimate, `${dollars} = ${cents}¢`).toMatchObject({
+        minAmountCents: cents,
+        maxAmountCents: cents,
+      });
+    }
+  });
+
+  it("reads a free quote as free, not unknown", async () => {
+    const handle = await submitWith({ ...BASE, source: "free", amount: "0", amount_cents: 0 });
+    expect(handle.estimate).toMatchObject({
+      source: "free",
+      isExact: false,
+      isEstimated: false,
+      isFree: true,
+      isUnknown: false,
+      amount: "0",
+      amountCents: 0,
+    });
+  });
+
+  it("reads a free quote with no charge fields as free", async () => {
+    const handle = await submitWith({ ...BASE, source: "free", amount: "0" });
+    expect(handle.estimate).toMatchObject({
+      isFree: true,
+      amount: "0",
+      amountCents: null,
+      credits: null,
+    });
+  });
+
+  it("reads an unknown quote with its reason", async () => {
+    for (const reason of ["not_quotable", "unpriced_model", "byok", "pricing_unavailable"]) {
+      const handle = await submitWith({ ...BASE, source: "unknown", reason });
+      expect(handle.estimate, reason).toMatchObject({
+        source: "unknown",
+        isExact: false,
+        isEstimated: false,
+        isFree: false,
+        isUnknown: true,
+        amount: null,
+        reason,
+      });
+    }
+  });
+
+  it("reads an unrecognised source as unknown, keeping the value verbatim", async () => {
+    const handle = await submitWith({ ...BASE, source: "provisional", amount: "0.04" });
+    expect(handle.estimate).toMatchObject({
+      source: "provisional",
+      isExact: false,
+      isEstimated: false,
+      isUnknown: true,
+      // Still reported — the field is data — but `isUnknown` is what says not
+      // to trust it.
+      amount: "0.04",
+    });
+  });
+
+  it("is null when the acceptance carries no estimate", async () => {
+    const handle = await submitWith(undefined);
+    expect(handle.estimate).toBeNull();
+    // And with the key absent altogether, the default shape.
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = queueScript({ statuses: [DONE] });
+      const absent = await comfy.models.submit(MODEL, {});
+      expect(absent.estimate).toBeNull();
+    });
+  });
+
+  it("is null for a malformed estimate, and the submit still succeeds", async () => {
+    const malformed: unknown[] = [
+      null,
+      "0.04",
+      [BASE],
+      { ...BASE },
+      { ...BASE, source: "" },
+      { ...BASE, source: 1 },
+      { source: "exact", amount: "0.04" },
+      { ...BASE, source: "exact", currency: 1 },
+      { ...BASE, source: "exact", pricing_as_of: null },
+      { ...BASE, source: "exact", amount: 0.04 },
+      { ...BASE, source: "exact", amount: "0.04", amount_cents: "4" },
+      { ...BASE, source: "exact", amount: "0.04", credits: "8.44" },
+      { ...BASE, source: "estimated", min_amount: 0, max_amount: "1" },
+      { ...BASE, source: "unknown", reason: 7 },
+      // The figure the source promises is missing.
+      { ...BASE, source: "exact" },
+      { ...BASE, source: "exact", amount: null, amount_cents: 4 },
+      { ...BASE, source: "estimated", min_amount: "0.01" },
+      { ...BASE, source: "estimated", max_amount: "0.05" },
+      // A reversed range: the lower bound is above the upper one.
+      { ...BASE, source: "estimated", min_amount: "0.08", max_amount: "0.02" },
+      { ...BASE, source: "estimated", min_amount: "10", max_amount: "9.99999999" },
+      { ...BASE, source: "estimated", min_amount: "0.100000001", max_amount: "0.1" },
+      // Reversed past a `number`'s precision: both read as the same double.
+      { ...BASE, source: "estimated", min_amount: "0.10000000000000000001", max_amount: "0.1" },
+      // Dollar bounds in order, but the cents bounds reversed.
+      {
+        ...BASE,
+        source: "estimated",
+        min_amount: "0.01",
+        max_amount: "0.05",
+        min_amount_cents: 5,
+        max_amount_cents: 1,
+      },
+      // Cents that do not restate the dollar figure beside them.
+      {
+        ...BASE,
+        source: "estimated",
+        min_amount: "0.01",
+        max_amount: "0.05",
+        min_amount_cents: 100,
+        max_amount_cents: 500,
+      },
+      {
+        ...BASE,
+        source: "estimated",
+        min_amount: "0.01",
+        max_amount: "0.05",
+        max_amount_cents: 6.1,
+      },
+      { ...BASE, source: "exact", amount: "0.04", amount_cents: 400 },
+      // Fewer written digits are dropped zeros, not coarser rounding: "1" is
+      // 1.00000000, so 199 cents is a different figure, as is 5 beside "0.04".
+      { ...BASE, source: "exact", amount: "1", amount_cents: 199 },
+      { ...BASE, source: "exact", amount: "0.04", amount_cents: 5 },
+      {
+        ...BASE,
+        source: "estimated",
+        min_amount: "1",
+        max_amount: "2",
+        min_amount_cents: 100.5,
+        max_amount_cents: 200,
+      },
+      // A negative cents or credits figure.
+      {
+        ...BASE,
+        source: "estimated",
+        min_amount: "0.01",
+        max_amount: "0.05",
+        min_amount_cents: -500,
+        max_amount_cents: -1,
+      },
+      { ...BASE, source: "unknown", reason: "byok", amount_cents: -4 },
+      { ...BASE, source: "exact", amount: "0.04", amount_cents: 4, credits: -8.44 },
+      // A `free` quote without its "0", or carrying a charge.
+      { ...BASE, source: "free" },
+      { ...BASE, source: "free", amount: "0.04" },
+      { ...BASE, source: "free", amount: "0", amount_cents: 4 },
+      { ...BASE, source: "free", amount: "0", credits: 8.44 },
+      // A dollar figure that is not a decimal numeral.
+      { ...BASE, source: "exact", amount: "" },
+      { ...BASE, source: "exact", amount: " " },
+      { ...BASE, source: "exact", amount: "abc" },
+      { ...BASE, source: "exact", amount: "1e-2" },
+      { ...BASE, source: "exact", amount: "-0.04" },
+      { ...BASE, source: "estimated", min_amount: "0.01", max_amount: "$0.05" },
+    ];
+    for (const estimate of malformed) {
+      const handle = await submitWith(estimate);
+      expect(handle.requestId, JSON.stringify(estimate)).toBe(REQUEST_ID);
+      expect(handle.estimate, JSON.stringify(estimate)).toBeNull();
+    }
+  });
+
+  it("keeps an unrecognised spelling of source unrecognised rather than trimming it", async () => {
+    const handle = await submitWith({ ...BASE, source: " exact ", amount: "0.04" });
+    expect(handle.estimate).toMatchObject({
+      source: " exact ",
+      isExact: false,
+      isEstimated: false,
+      isUnknown: true,
+    });
+  });
+
+  it("holds raw as a frozen copy, not the decoded body itself", () => {
+    const wire = { ...BASE, source: "exact", amount: "0.04" };
+    const estimate = costEstimateOf(wire);
+    expect(estimate?.raw).toEqual(wire);
+    expect(estimate?.raw).not.toBe(wire);
+    expect(Object.isFrozen(estimate?.raw)).toBe(true);
+    expect(Object.isFrozen(wire)).toBe(false);
+  });
+
+  it("reads a non-finite number as malformed, and never throws on any input", () => {
+    // Not reachable over JSON, so asserted on the reader directly.
+    for (const credits of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(costEstimateOf({ ...BASE, source: "exact", amount: "0.04", credits })).toBeNull();
+    }
+    for (const value of [undefined, 0, true, Symbol("x"), () => 1, new Date()]) {
+      expect(() => costEstimateOf(value)).not.toThrow();
+    }
+  });
+
+  it("is null on an idempotent replay, even if the body carries one", async () => {
+    const handle = await submitWith(
+      { ...BASE, source: "exact", amount: "0.04" },
+      { "Idempotent-Replayed": "true" },
+    );
+    expect(handle.requestId).toBe(REQUEST_ID);
+    expect(handle.estimate).toBeNull();
+  });
+
+  it("is null on a handle rebuilt by comfy.models.handle", () => {
+    forbidNetwork();
+    config({ credentials: CREDENTIAL });
+    expect(comfy.models.handle(MODEL, REQUEST_ID).estimate).toBeNull();
+  });
+});
+
+describe("RequestHandle.droppedParams", () => {
+  const DROPPED = [
+    "moderation (fal applies its own, non-configurable safety filtering)",
+    "seed (not supported by this provider)",
+  ];
+
+  async function submitWith(submitHeaders?: Record<string, string>): Promise<RequestHandle> {
+    return await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = queueScript({ statuses: [DONE], submitHeaders });
+      return await comfy.models.submit(MODEL, { prompt: "a cat" });
+    });
+  }
+
+  it("reads the acceptance's X-Comfy-Router-Dropped-Params as a JSON array, commas intact", async () => {
+    const handle = await submitWith({ "X-Comfy-Router-Dropped-Params": JSON.stringify(DROPPED) });
+    expect(handle.droppedParams).toEqual(DROPPED);
+    expect(Object.isFrozen(handle.droppedParams)).toBe(true);
+  });
+
+  it("keeps a header that is not a JSON array of strings as one entry, as run does", async () => {
+    const handle = await submitWith({ "X-Comfy-Router-Dropped-Params": "seed, moderation" });
+    expect(handle.droppedParams).toEqual(["seed, moderation"]);
+  });
+
+  it("is null when the acceptance carries no header", async () => {
+    expect((await submitWith()).droppedParams).toBeNull();
+  });
+
+  it("is read off an idempotent replay too, unlike the estimate", async () => {
+    // A replayed acceptance still carries the header, and the handle reports
+    // what THAT response said — Router may recompute it on replay, so it is
+    // not promised to be the original submission's disclosure.
+    const handle = await submitWith({
+      "X-Comfy-Router-Dropped-Params": JSON.stringify(DROPPED),
+      "Idempotent-Replayed": "true",
+    });
+    expect(handle.droppedParams).toEqual(DROPPED);
+  });
+
+  it("is null on a handle rebuilt by comfy.models.handle", () => {
+    forbidNetwork();
+    config({ credentials: CREDENTIAL });
+    expect(comfy.models.handle(MODEL, REQUEST_ID).droppedParams).toBeNull();
+  });
+
+  it("reaches the result get() returns, and so subscribe()'s", async () => {
+    // The result route never carries the header, so without the acceptance's
+    // disclosure a subscribe caller would always read `null`.
+    const submitHeaders = { "X-Comfy-Router-Dropped-Params": JSON.stringify(DROPPED) };
+    const [collected, subscribed] = await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = queueScript({ statuses: [DONE], submitHeaders });
+      const handle = await comfy.models.submit(MODEL, { prompt: "a cat" });
+      const viaCollect = await handle.get();
+      server.state.respond = queueScript({ statuses: [DONE], submitHeaders });
+      return [viaCollect, await comfy.models.subscribe(MODEL, { prompt: "a cat" })];
+    });
+    expect(collected.droppedParams).toEqual(DROPPED);
+    expect(subscribed.droppedParams).toEqual(DROPPED);
+  });
+
+  it("lets the result route's own header win over the acceptance's", async () => {
+    const result = await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = queueScript({
+        statuses: [DONE],
+        submitHeaders: { "X-Comfy-Router-Dropped-Params": JSON.stringify(DROPPED) },
+        resultHeaders: { "X-Comfy-Router-Dropped-Params": JSON.stringify(["seed"]) },
+      });
+      return await (await comfy.models.submit(MODEL, { prompt: "a cat" })).get();
+    });
+    expect(result.droppedParams).toEqual(["seed"]);
+  });
+});
+
+describe("a submit refused 402 budget_exceeded", () => {
+  const BUDGET = {
+    id: "bud_1",
+    scope_kind: "workspace",
+    scope_id: "ws_1",
+    mode: "hard",
+    limit_micro_usd: 5_000_000,
+    spent_micro_usd: 5_000_000,
+    limit_credits: 1055,
+    spent_credits: 1055,
+    resets_at: "2026-12-01T00:00:00Z",
+    set_by: "owner",
+  };
+
+  async function refuse(body: Record<string, unknown>): Promise<routerErrors.BudgetExceeded> {
+    return await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = () => ({
+        status: 402,
+        errorType: "budget_exceeded",
+        body: {
+          detail: "A hard spend cap has been reached.",
+          error_type: "budget_exceeded",
+          ...body,
+        },
+      });
+      const err: unknown = await comfy.models.submit(MODEL, {}).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(routerErrors.BudgetExceeded);
+      // Terminal: the cap stays reached, so a re-send is refused the same way.
+      expect(server.state.requestCount).toBe(1);
+      return err as routerErrors.BudgetExceeded;
+    });
+  }
+
+  it("carries the body's budget and blocking_budgets, camelCased", async () => {
+    const err = await refuse({ budget: BUDGET, blocking_budgets: [BUDGET] });
+    const expected = {
+      id: "bud_1",
+      scopeKind: "workspace",
+      scopeId: "ws_1",
+      mode: "hard",
+      limitMicroUsd: 5_000_000,
+      spentMicroUsd: 5_000_000,
+      limitCredits: 1055,
+      spentCredits: 1055,
+      resetsAt: "2026-12-01T00:00:00Z",
+      setBy: "owner",
+    };
+    expect(err.budget).toEqual(expected);
+    expect(err.blockingBudgets).toEqual([expected]);
+  });
+
+  it("is undefined and empty when the body carries no budget detail", async () => {
+    const err = await refuse({});
+    expect(err.budget).toBeUndefined();
+    expect(err.blockingBudgets).toEqual([]);
+  });
+});
+
+describe("comfy.models.submit stamps the Idempotency-Key onto every failure", () => {
+  it("stamps a raw transport failure, preserving its TypeError identity", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.resetTimes = 1; // socket destroyed mid-request — no status at all
+
+      const err = (await comfy.models
+        .submit(MODEL, {}, { retry: false, idempotencyKey: "k-transport" })
+        .catch((e: unknown) => e)) as TypeError & Record<string, unknown>;
+
+      expect(err).toBeInstanceOf(TypeError);
+      expect(err.message).toBe("fetch failed"); // identity + message untouched
+      expect(err.idempotencyKey).toBe("k-transport");
+      expect(err.requestId).toBeNull();
+      expect(err.retryAfter).toBeNull();
+    });
+  });
+
+  it("stamps an already-aborted signal's AbortError", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const controller = new AbortController();
+      controller.abort();
+
+      const err = (await comfy.models
+        .submit(MODEL, {}, { signal: controller.signal, idempotencyKey: "k-abort" })
+        .catch((e: unknown) => e)) as Error & Record<string, unknown>;
+
+      expect(err).not.toBeInstanceOf(ComfyError);
+      expect(err.name).toBe("AbortError");
+      expect(err.idempotencyKey).toBe("k-abort");
+    });
+  });
+
+  it("gives concurrent submits sharing one AbortController their OWN key", async () => {
+    // Same hazard as `models.run`: one already-aborted signal is the reason
+    // object BOTH calls reject with, so stamping it in place would let the
+    // first call decide the key the second one reads.
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const controller = new AbortController();
+      controller.abort();
+
+      const [a, b] = (await Promise.all([
+        comfy.models
+          .submit(MODEL, {}, { signal: controller.signal, idempotencyKey: "k-one" })
+          .catch((e: unknown) => e),
+        comfy.models
+          .submit(MODEL, {}, { signal: controller.signal, idempotencyKey: "k-two" })
+          .catch((e: unknown) => e),
+      ])) as (Error & Record<string, unknown>)[];
+
+      expect(a.name).toBe("AbortError");
+      expect(b.name).toBe("AbortError");
+      expect(a.idempotencyKey).toBe("k-one");
+      expect(b.idempotencyKey).toBe("k-two");
+      expect((controller.signal.reason as Record<string, unknown>).idempotencyKey).toBeUndefined();
+    });
+  });
+
+  it("stamps the RouterError a bare 502 decodes to", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = () => ({
+        status: 502,
+        errorType: "provider_error",
+        body: { detail: "bad gateway", error_type: "provider_error" },
+      });
+
+      const err = (await comfy.models
+        .submit(MODEL, {}, { retry: false, idempotencyKey: "k-502" })
+        .catch((e: unknown) => e)) as routerErrors.RouterError;
+
+      expect(err).toBeInstanceOf(routerErrors.ProviderError);
+      expect(err).toBeInstanceOf(routerErrors.RouterError);
+      expect(err.httpStatus).toBe(502);
+      expect(err.idempotencyKey).toBe("k-502");
+    });
+  });
+
+  it("stamps the request_timeout ComfyError a spent deadline raises", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.hang = true; // never answers, so the deadline is what ends the call
+
+      const err = (await comfy.models
+        .submit(MODEL, {}, { timeoutMs: 50, retry: false, idempotencyKey: "k-timeout" })
+        .catch((e: unknown) => e)) as ComfyError;
+
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("request_timeout");
+      expect(err.idempotencyKey).toBe("k-timeout");
+    });
   });
 });
 
@@ -457,9 +1038,8 @@ describe("RequestHandle.get", () => {
       const result = await handle.get();
 
       // The DISCRIMINANT, so a caller can narrow one `RunResult` across both
-      // paths. The queued result route is read as a document, so this arm is
-      // the only one it produces — `"binary"` is the synchronous route's,
-      // decided off the generation's own `Content-Type`.
+      // paths. `"json"` is what a JSON `Content-Type` produces; a partner's own
+      // media type produces `"binary"`, exactly as on the synchronous route.
       expect(result.kind).toBe("json");
       // No cast: `data` is the supplied type, exactly as `run<T>` gives it.
       expect(result.data.images[0].url).toBe("https://example.invalid/out.png");
@@ -468,6 +1048,82 @@ describe("RequestHandle.get", () => {
         `GET ${STATUS_PATH}`,
         `GET ${REQUEST_PATH}`,
       ]);
+    });
+  });
+
+  it("reports replayed: false, and again on a second collection of the same handle", async () => {
+    // The queued result route carries no `Idempotent-Replayed` — a replay
+    // marker belongs to the synchronous route's same-key re-send — so this
+    // path's `replayed` is `false` on every real response, INCLUDING the
+    // second collection of a request that has already completed. That is the
+    // trap the field could set for a spend tracker: collecting twice is cheap
+    // and explicitly supported, and nothing about the second result says it is
+    // a repeat. `requestId` on the HANDLE is what identifies the one request,
+    // so it is what deduplication has to key on.
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = queueScript({ statuses: [DONE], result: PAYLOAD });
+
+      const handle = comfy.models.handle<typeof PAYLOAD>(MODEL, REQUEST_ID);
+      const first = await handle.get();
+      const second = await handle.get();
+
+      expect(first.replayed).toBe(false);
+      expect(second.replayed).toBe(false);
+      // Same request, collected twice — told apart from two runs by the
+      // handle's id and by nothing on the results themselves.
+      expect(handle.requestId).toBe(REQUEST_ID);
+      expect(second.data).toEqual(first.data);
+    });
+  });
+
+  it("lifts X-Comfy-Credits-Used off the RESULT response, not off the status poll", async () => {
+    // The queued route costs what the synchronous one does, so Router has
+    // every reason to stamp a price here too — and this path builds its
+    // `RunResult` by hand rather than through `finish`, so it is its own
+    // chance to drop the header on the floor.
+    //
+    // The two responses carry DIFFERENT values on purpose. `get()` polls to
+    // completion and then fetches the result, so it holds two stamped
+    // responses and could lift the price off either; the queued route's
+    // pricing header is an assumption (no spec declares it), which makes
+    // WHICH response it came off worth pinning rather than assuming. Stamping
+    // both with one value — which is what `server.state.creditsUsed` alone
+    // does, since the stub spreads it across every scripted response — passes
+    // whichever one the SDK read, and so pins nothing.
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = queueScript({
+        statuses: [DONE],
+        result: PAYLOAD,
+        resultHeaders: { "X-Comfy-Credits-Used": "2.75" },
+        statusHeaders: { "X-Comfy-Credits-Used": "9.99" },
+      });
+
+      expect((await comfy.models.handle(MODEL, REQUEST_ID).get()).creditsUsed).toBe("2.75");
+    });
+
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = queueScript({ statuses: [DONE], result: PAYLOAD });
+      server.state.creditsUsed = null;
+
+      // "Not reported", not "free".
+      expect((await comfy.models.handle(MODEL, REQUEST_ID).get()).creditsUsed).toBeNull();
+    });
+
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = queueScript({
+        statuses: [DONE],
+        result: PAYLOAD,
+        resultHeaders: { "X-Comfy-Credits-Used": "   " },
+      });
+
+      // Blank is "not reported" here too — the queued path normalizes through
+      // the same `parseCreditsUsed` the synchronous one does, so `""` cannot
+      // reach a caller and read as a cost of zero.
+      expect((await comfy.models.handle(MODEL, REQUEST_ID).get()).creditsUsed).toBeNull();
     });
   });
 
@@ -522,6 +1178,39 @@ describe("RequestHandle.get", () => {
     });
   });
 
+  it("rejects with ResultExpired on a 410 result_expired from the result route, and does not retry it", async () => {
+    // The request finished and its result aged out of retention. Permanent for
+    // that id, so one attempt: re-reading answers the same way, and re-submitting
+    // is the caller's call, not a retry's.
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const script = queueScript({ statuses: [DONE] });
+      server.state.respond = (request) =>
+        request.method === "GET" && request.path === REQUEST_PATH
+          ? {
+              status: 410,
+              errorType: "result_expired",
+              body: { detail: "The result is no longer stored.", error_type: "result_expired" },
+            }
+          : script(request);
+
+      const err = (await comfy.models
+        .handle(MODEL, REQUEST_ID)
+        .get()
+        .catch((e: unknown) => e)) as routerErrors.RouterError;
+
+      expect(err).toBeInstanceOf(routerErrors.ResultExpired);
+      expect(err).toBeInstanceOf(routerErrors.RouterError);
+      expect(err).not.toBeInstanceOf(routerErrors.RequestNotFound);
+      expect(err.httpStatus).toBe(410);
+      expect(err.message).toBe("The result is no longer stored.");
+      expect(server.state.requests.map((r) => `${r.method} ${r.path}`)).toEqual([
+        `GET ${STATUS_PATH}`,
+        `GET ${REQUEST_PATH}`,
+      ]);
+    });
+  });
+
   it("keeps an `error_type` in the provider's own output out of the raising path", async () => {
     // The result route's body is the partner's payload, forwarded verbatim. A
     // model whose native output happens to have an `error_type` field must not
@@ -570,6 +1259,191 @@ describe("RequestHandle.get", () => {
         .catch((e: unknown) => e)) as ComfyError;
       expect(err).toBeInstanceOf(ComfyError);
       expect(err.code).toBe("invalid_response");
+      expect(err.cause).toBeInstanceOf(SyntaxError);
+    });
+  });
+
+  it("keeps queuedRequestId when parsing a declared-JSON result fails for a reason other than its shape", async () => {
+    const marker = '{"rangeErrorMarker":true}';
+    const realParse = JSON.parse;
+    const spy = vi.spyOn(JSON, "parse").mockImplementation((text: string, reviver?) => {
+      if (text === marker) throw new RangeError("Maximum call stack size exceeded");
+      return realParse(text, reviver) as unknown;
+    });
+    try {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = (request) => {
+          if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+          return { status: 200, body: marker, contentType: "application/json" };
+        };
+        const err = await comfy.models
+          .handle(MODEL, REQUEST_ID)
+          .get()
+          .catch((e: unknown) => e);
+
+        if (!(err instanceof ComfyError)) throw err;
+        expect(err.code).toBe("invalid_response");
+        expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
+        expect(err.cause).toBeInstanceOf(RangeError);
+        expect(err.message).not.toContain("is not JSON");
+        expect(err.message).toContain("ran out of resources");
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("returns headerless result bytes too long to decode as bytes, not as an error", async () => {
+    const bytes = new Uint8Array([0x7b, 0x7d, 0x00, 0x01]);
+    const realDecode = TextDecoder.prototype.decode;
+    const spy = vi.spyOn(TextDecoder.prototype, "decode").mockImplementation(function (
+      this: TextDecoder,
+      input,
+      options,
+    ) {
+      if (
+        input instanceof Uint8Array &&
+        input.byteLength === bytes.byteLength &&
+        input.every((b, i) => b === bytes[i])
+      ) {
+        throw new RangeError("Invalid string length");
+      }
+      return realDecode.call(this, input, options);
+    });
+    try {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = (request) => {
+          if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+          return { status: 200, body: bytes, contentType: null };
+        };
+        const result = await comfy.models.handle(MODEL, REQUEST_ID).get();
+
+        expect(result.kind).toBe("binary");
+        if (result.kind !== "binary") throw new Error("unreachable");
+        expect(Array.from(result.data)).toEqual(Array.from(bytes));
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("returns a headerless result the parser ran out of room on as bytes, not as an error", async () => {
+    // Nothing declared a document, and a re-collect would fail the same way,
+    // so the bytes are the one lossless answer.
+    const marker = '{"rangeErrorMarker":true}';
+    const realParse = JSON.parse;
+    const spy = vi.spyOn(JSON, "parse").mockImplementation((text: string, reviver?) => {
+      if (text === marker) throw new RangeError("Maximum call stack size exceeded");
+      return realParse(text, reviver) as unknown;
+    });
+    try {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = (request) => {
+          if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+          return { status: 200, body: marker, contentType: null };
+        };
+        const result = await comfy.models.handle(MODEL, REQUEST_ID).get();
+
+        expect(result.kind).toBe("binary");
+        if (result.kind !== "binary") throw new Error("unreachable");
+        expect(new TextDecoder().decode(result.data)).toBe(marker);
+        expect(result.contentType).toBe("");
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("raises an error body too long to decode as its typed error, without retrying", async () => {
+    // A decode failure is a fact about the body, not a transport failure:
+    // retrying would re-download it every attempt.
+    const page = new Uint8Array([0x3c, 0x68, 0x31, 0x3e, 0x00, 0x02]);
+    const realDecode = TextDecoder.prototype.decode;
+    const spy = vi.spyOn(TextDecoder.prototype, "decode").mockImplementation(function (
+      this: TextDecoder,
+      input,
+      options,
+    ) {
+      if (
+        input instanceof Uint8Array &&
+        input.byteLength === page.byteLength &&
+        input.every((b, i) => b === page[i])
+      ) {
+        throw new RangeError("Invalid string length");
+      }
+      return realDecode.call(this, input, options);
+    });
+    try {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        let resultCalls = 0;
+        server.state.respond = (request) => {
+          if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+          resultCalls += 1;
+          return { status: 403, body: page, contentType: "text/html", errorType: "not_enabled" };
+        };
+        const err = await comfy.models
+          .handle(MODEL, REQUEST_ID)
+          .get({ retry: { baseDelayMs: 1 }, timeoutMs: 5_000 })
+          .catch((e: unknown) => e);
+
+        expect(err).toBeInstanceOf(routerErrors.NotEnabled);
+        expect(resultCalls).toBe(1);
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("does not blame a status body's shape for a parse that ran out of resources", async () => {
+    const marker = '{"rangeErrorMarker":true}';
+    const realParse = JSON.parse;
+    const spy = vi.spyOn(JSON, "parse").mockImplementation((text: string, reviver?) => {
+      if (text === marker) throw new RangeError("Maximum call stack size exceeded");
+      return realParse(text, reviver) as unknown;
+    });
+    try {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = () => ({ status: 200, body: marker });
+        const err = await comfy.models
+          .handle(MODEL, REQUEST_ID)
+          .status()
+          .catch((e: unknown) => e);
+
+        if (!(err instanceof ComfyError)) throw err;
+        expect(err.code).toBe("invalid_response");
+        expect(err.cause).toBeInstanceOf(RangeError);
+        expect(err.message).not.toContain("is not JSON");
+        expect(err.message).toContain("ran out of resources");
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("names the queued request on a deadline that expires while the result streams", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = (request) => {
+        if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+        return null;
+      };
+      const handle = comfy.models.handle(MODEL, REQUEST_ID);
+      const completion = await handle.status();
+      // Headers arrive, then the body stalls: the deadline fires mid-read.
+      server.state.stallBody = true;
+
+      const err = (await handle
+        .collect(completion, { budgetMs: 300, retry: false })
+        .catch((e: unknown) => e)) as ComfyError;
+
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("request_timeout");
+      expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
     });
   });
 
@@ -589,6 +1463,8 @@ describe("RequestHandle.get", () => {
       expect(err).toBeInstanceOf(ComfyError);
       expect(err.code).toBe("invalid_response");
       expect(err.message).toContain("202");
+      // No cause was given, so none is set — not an own `cause: undefined`.
+      expect("cause" in err).toBe(false);
     });
   });
 
@@ -705,6 +1581,303 @@ describe("comfy.models.handle", () => {
       expect(server.state.lastPath).toBe(
         "/v2/models/fal%20ai/flux%23pro/requests/req%20id%231/status",
       );
+    });
+  });
+});
+
+/**
+ * The result route's 200 is declared as `application/json` OR `*\/*` bytes, and
+ * the handle branches on `Content-Type` exactly as `run` does. Router refuses
+ * binary models at submit today, so this is the contract's arm rather than one
+ * a live queue produces yet.
+ */
+describe("RequestHandle on a binary result", () => {
+  /** The head of a real `audio/mpeg` body, including bytes that are not valid
+   * UTF-8 and would not survive a text decode — the fixture `run` uses. */
+  const MP3_BYTES = new Uint8Array([
+    0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xfb, 0x90, 0x64, 0x00, 0x0d,
+  ]);
+
+  function binaryScript(
+    body: Uint8Array | string | undefined,
+    contentType: string | null,
+    headers?: Record<string, string>,
+  ) {
+    return (request: RecordedRequest) => {
+      if (request.method === "POST" && request.path === SUBMIT_PATH) {
+        return { status: 201, body: { request_id: REQUEST_ID, status: "IN_QUEUE" } };
+      }
+      if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+      return { status: 200, body, contentType, headers };
+    };
+  }
+
+  it("get() resolves audio/mpeg bytes verbatim as the binary arm", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = binaryScript(MP3_BYTES, "audio/mpeg");
+      server.state.requestId = "http-req-bin";
+
+      const result = await comfy.models.handle(MODEL, REQUEST_ID).get();
+
+      if (result.kind !== "binary") throw new Error(`expected binary, got ${result.kind}`);
+      expect(result.contentType).toBe("audio/mpeg");
+      expect(result.data).toEqual(MP3_BYTES);
+      expect(result.requestId).toBe("http-req-bin");
+    });
+  });
+
+  it("subscribe() resolves to the binary arm too", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = binaryScript(MP3_BYTES, "audio/mpeg");
+
+      const result = await comfy.models.subscribe(MODEL, { text: "hi" });
+
+      if (result.kind !== "binary") throw new Error(`expected binary, got ${result.kind}`);
+      expect(result.data).toEqual(MP3_BYTES);
+    });
+  });
+
+  it("keeps the full Content-Type string, parameters included", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = binaryScript(MP3_BYTES, "audio/mpeg; rate=44100");
+
+      const result = await comfy.models.handle(MODEL, REQUEST_ID).get();
+
+      if (result.kind !== "binary") throw new Error(`expected binary, got ${result.kind}`);
+      expect(result.contentType).toBe("audio/mpeg; rate=44100");
+    });
+  });
+
+  it("returns a headerless non-JSON body as binary with an empty contentType", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = binaryScript(MP3_BYTES, null);
+
+      const result = await comfy.models.handle(MODEL, REQUEST_ID).get();
+
+      if (result.kind !== "binary") throw new Error(`expected binary, got ${result.kind}`);
+      expect(result.contentType).toBe("");
+      expect(result.data).toEqual(MP3_BYTES);
+    });
+  });
+
+  it("still parses a headerless JSON body as the json arm", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = binaryScript(JSON.stringify(PAYLOAD), null);
+
+      const result = await comfy.models.handle(MODEL, REQUEST_ID).get();
+
+      expect(result.kind).toBe("json");
+      expect(result.data).toEqual(PAYLOAD);
+    });
+  });
+
+  it("accepts any media type on the result request and only JSON on the status request", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = binaryScript(MP3_BYTES, "audio/mpeg");
+
+      await comfy.models.handle(MODEL, REQUEST_ID).get();
+
+      expect(server.state.requests.map((r) => [r.path, r.accept])).toEqual([
+        [STATUS_PATH, "application/json"],
+        [REQUEST_PATH, "application/json, */*;q=0.9"],
+      ]);
+    });
+  });
+
+  it("rejects an empty 200 rather than handing back zero bytes", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = binaryScript(undefined, "audio/mpeg");
+
+      const err = (await comfy.models
+        .handle(MODEL, REQUEST_ID)
+        .get()
+        .catch((e: unknown) => e)) as ComfyError;
+
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("invalid_response");
+    });
+  });
+
+  it("drops the body of a retryable result response instead of reading it", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      let resultCalls = 0;
+      server.state.respond = (request) => {
+        if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+        resultCalls += 1;
+        // A 503 that declares a body it never sends: reading it would wait
+        // out the deadline, so the retry landing proves it was never read.
+        if (resultCalls === 1) {
+          return { status: 503, headers: { "Content-Length": String(DEFAULT_MAX_RESPONSE_BYTES) } };
+        }
+        return { status: 200, body: MP3_BYTES, contentType: "audio/mpeg" };
+      };
+
+      const result = await comfy.models
+        .handle(MODEL, REQUEST_ID)
+        .get({ retry: { baseDelayMs: 1 }, timeoutMs: 5_000 });
+
+      expect(result.kind).toBe("binary");
+      expect(resultCalls).toBe(2);
+    });
+  });
+
+  it("refuses a result that declares more than the default cap, without retrying", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = binaryScript(undefined, "audio/mpeg", {
+        "Content-Length": String(DEFAULT_MAX_RESPONSE_BYTES + 1),
+      });
+
+      const err = (await comfy.models
+        .handle(MODEL, REQUEST_ID)
+        .get()
+        .catch((e: unknown) => e)) as ComfyError;
+
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("response_too_large");
+      expect(err.details?.maxBytes).toBe(DEFAULT_MAX_RESPONSE_BYTES);
+      expect(err.message).toContain(REQUEST_ID);
+      // `get()` takes `maxBytes`, so the advice to raise it is one the caller can act on.
+      expect(err.message).toContain("raise maxBytes");
+      expect(server.state.requests.map((r) => r.path)).toEqual([STATUS_PATH, REQUEST_PATH]);
+    });
+  });
+
+  it("honours a per-call maxBytes on get(), and a larger one collects the same request", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = binaryScript(MP3_BYTES, "audio/mpeg");
+      const handle = comfy.models.handle(MODEL, REQUEST_ID);
+
+      const err = (await handle.get({ maxBytes: 4 }).catch((e: unknown) => e)) as ComfyError;
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("response_too_large");
+      expect(err.details?.maxBytes).toBe(4);
+      expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
+
+      const result = await handle.get({ maxBytes: null });
+      expect(result.kind).toBe("binary");
+      expect(Array.from(result.data as Uint8Array)).toEqual(Array.from(MP3_BYTES));
+    });
+  });
+
+  it("honours a per-call maxBytes on subscribe()", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = binaryScript(MP3_BYTES, "audio/mpeg");
+
+      const err = (await comfy.models
+        .subscribe(MODEL, { prompt: "a cat" }, { maxBytes: 4 })
+        .catch((e: unknown) => e)) as ComfyError;
+
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("response_too_large");
+      expect(err.details?.maxBytes).toBe(4);
+      // `subscribe` returns no handle on this path, so the error is the only
+      // place the id to collect with a larger cap can come from.
+      expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
+      const result = await comfy.models
+        .handle(MODEL, err.details?.queuedRequestId as string)
+        .get({ maxBytes: null });
+      expect(result.kind).toBe("binary");
+    });
+  });
+
+  it("reports a 202 from the result route as not finished, even past the cap", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = (request) => {
+        if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+        return { status: 202, body: { request_id: REQUEST_ID, status: "IN_PROGRESS" } };
+      };
+
+      const err = (await comfy.models
+        .handle(MODEL, REQUEST_ID)
+        .get({ maxBytes: 4 })
+        .catch((e: unknown) => e)) as ComfyError;
+
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("invalid_response");
+      expect(err.httpStatus).toBe(202);
+      expect(err.message).toContain("answered 202");
+      // "Not finished" is exactly when collecting later is the remedy.
+      expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
+    });
+  });
+
+  it("reads an error envelope past a small cap far enough to keep its body-only bucket", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = (request) => {
+        if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+        return {
+          status: 422,
+          body: {
+            error_type: "invalid_input",
+            detail: [{ loc: ["body", "prompt"], msg: "m".repeat(2_000), type: "value_error" }],
+          },
+        };
+      };
+
+      const err = (await comfy.models
+        .handle(MODEL, REQUEST_ID)
+        .get({ maxBytes: 4 })
+        .catch((e: unknown) => e)) as routerErrors.InvalidInput;
+
+      expect(err).toBeInstanceOf(routerErrors.InvalidInput);
+      expect(err.detail).toHaveLength(1);
+    });
+  });
+
+  it("resolves the cap inside collect() for a direct caller", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      // Declared past the default cap and never sent: a body small enough to
+      // pass under any cap would read the same whether omission meant the
+      // default or no cap at all.
+      server.state.respond = binaryScript(undefined, "audio/mpeg", {
+        "Content-Length": String(DEFAULT_MAX_RESPONSE_BYTES + 1),
+      });
+      const handle = comfy.models.handle(MODEL, REQUEST_ID);
+      const completion = await handle.status();
+
+      await expect(
+        handle.collect(completion, { budgetMs: null, retry: false, maxBytes: Number.NaN }),
+      ).rejects.toThrow(/RequestHandle\.collect\(options\.maxBytes\)/);
+      // Omitted is the default cap, not "no cap".
+      await expect(
+        handle.collect(completion, { budgetMs: null, retry: false }),
+      ).rejects.toMatchObject({
+        code: "response_too_large",
+        details: { maxBytes: DEFAULT_MAX_RESPONSE_BYTES },
+      });
+      expect(server.state.requests.map((r) => r.path)).toEqual([STATUS_PATH, REQUEST_PATH]);
+    });
+  });
+
+  it("rejects an invalid maxBytes before any request is made", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = binaryScript(MP3_BYTES, "audio/mpeg");
+
+      await expect(
+        comfy.models.subscribe(MODEL, { prompt: "a cat" }, { maxBytes: Number.NaN }),
+      ).rejects.toThrow(/models\.subscribe\(options\.maxBytes\)/);
+      await expect(comfy.models.handle(MODEL, REQUEST_ID).get({ maxBytes: -1 })).rejects.toThrow(
+        /RequestHandle\.get\(options\.maxBytes\)/,
+      );
+      await expect(
+        comfy.models.handle(MODEL, REQUEST_ID).get({ maxBytes: 100.5 }),
+      ).rejects.toBeInstanceOf(TypeError);
+      expect(server.state.requests).toEqual([]);
     });
   });
 });
@@ -935,6 +2108,253 @@ describe("poll pacing", () => {
         const update = await comfy.models.handle(MODEL, REQUEST_ID).status();
         expect(update.retryAfterMs, raw).toBeNull();
       }
+    });
+  });
+});
+
+describe("the status, submit and cancel envelope reads", () => {
+  /** The cap `send` reads a queue envelope to; one byte past it breaches. */
+  const ENVELOPE_CAP = 1_048_576;
+  const OVERSIZED = "a".repeat(ENVELOPE_CAP + 1);
+  const CHUNK = 64 * 1024;
+  /** 4 MiB with no Content-Length: only counting the bytes can refuse it. */
+  const CHUNKED = { chunkBytes: CHUNK, chunks: 64 };
+
+  const variants = [
+    { name: "declared by Content-Length", oversized: { body: OVERSIZED } },
+    { name: "chunked, with no Content-Length", oversized: { chunked: CHUNKED } },
+  ] as const;
+
+  for (const variant of variants) {
+    it(`fails subscribe fast on an oversized 200 status body ${variant.name}`, async () => {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = (request) => {
+          if (request.method === "POST" && request.path === SUBMIT_PATH) {
+            return { status: 202, body: { request_id: REQUEST_ID, status: "IN_QUEUE" } };
+          }
+          if (request.method === "GET" && request.path === STATUS_PATH) {
+            return { status: 200, ...variant.oversized };
+          }
+          return { status: 404, body: { detail: `unscripted ${request.method} ${request.path}` } };
+        };
+
+        const err = (await comfy.models
+          .subscribe(MODEL, {}, { timeoutMs: 30_000 })
+          .catch((e: unknown) => e)) as ComfyError;
+
+        expect(err).toBeInstanceOf(ComfyError);
+        expect(err.code).toBe("invalid_response");
+        expect(err.httpStatus).toBe(200);
+        expect(err.message).toContain("status call answered 200");
+        expect(err.details?.maxEnvelopeBytes).toBe(ENVELOPE_CAP);
+        // subscribe hands back no handle, so the error names the request.
+        expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
+        // Not the caller-actionable cap breach: there is no maxBytes to raise.
+        expect(err.details).not.toHaveProperty("maxBytes");
+        // The recovery collects this request; a second subscribe would submit
+        // (and bill) another one under a fresh idempotency key.
+        expect(err.message).toContain(
+          "comfy.models.handle(model, details.queuedRequestId).get({ maxBytes })",
+        );
+        expect(err.message).not.toContain("subscribe()");
+        // A verdict about the response, not a transport failure to retry.
+        const statusReads = server.state.requests.filter((r) => r.path === STATUS_PATH);
+        expect(statusReads).toHaveLength(1);
+        if ("body" in variant.oversized) {
+          expect(err.details?.contentLength).toBe(ENVELOPE_CAP + 1);
+        } else {
+          // Abandoned at the chunk that crossed the cap, not buffered in full.
+          expect(err.details?.bytesRead).toBeGreaterThan(ENVELOPE_CAP);
+          expect(err.details?.bytesRead).toBeLessThanOrEqual(ENVELOPE_CAP + CHUNK);
+        }
+      });
+    });
+  }
+
+  it("lets an explicit maxBytes on get() read a status answer past the default cap", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = (request) => {
+        if (request.method === "GET" && request.path === STATUS_PATH) {
+          return { status: 200, body: { ...DONE, padding: OVERSIZED } };
+        }
+        if (request.method === "GET" && request.path === REQUEST_PATH) {
+          return { status: 200, body: { ok: true } };
+        }
+        return { status: 404, body: { detail: `unscripted ${request.method} ${request.path}` } };
+      };
+      const handle = comfy.models.handle(MODEL, REQUEST_ID);
+
+      // The default result cap does not raise the per-poll status limit...
+      const err = (await handle.get().catch((e: unknown) => e)) as ComfyError;
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("invalid_response");
+      expect(err.details?.maxEnvelopeBytes).toBe(ENVELOPE_CAP);
+      expect(err.message).toContain("and a larger maxBytes");
+
+      // ...but an explicit one does, so the generation stays collectable.
+      const result = await handle.get({ maxBytes: 4 * ENVELOPE_CAP });
+      expect(result.data).toEqual({ ok: true });
+    });
+  });
+
+  it("does not advise a larger maxBytes for a status answer that could not be held at all", async () => {
+    // With the limit lifted, the only failure left is the runtime's own: a
+    // larger limit cannot fix that, so the error must not suggest one.
+    const marker = '{"request_id":"unholdable"}';
+    const realDecode = TextDecoder.prototype.decode;
+    const spy = vi.spyOn(TextDecoder.prototype, "decode").mockImplementation(function (
+      this: TextDecoder,
+      input,
+      options,
+    ) {
+      const text = realDecode.call(this, input, options);
+      if (text === marker) throw new RangeError("Invalid string length");
+      return text;
+    });
+    try {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = () => ({
+          status: 200,
+          body: marker,
+          contentType: "application/json",
+        });
+
+        const err = (await comfy.models
+          .handle(MODEL, REQUEST_ID)
+          .get({ maxBytes: null })
+          .catch((e: unknown) => e)) as ComfyError;
+
+        expect(err).toBeInstanceOf(ComfyError);
+        expect(err.code).toBe("invalid_response");
+        expect(err.cause).toBeInstanceOf(RangeError);
+        expect(err.message).toContain("could not be buffered with no envelope limit");
+        expect(err.message).not.toContain("maxBytes");
+        expect(err.details?.maxEnvelopeBytes).toBeNull();
+        expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("still reads a 202 submit acceptance past the cap, whose request_id nothing else carries", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = () => ({
+        status: 202,
+        body: { request_id: REQUEST_ID, status: "IN_QUEUE", input: OVERSIZED },
+      });
+
+      const handle = await comfy.models.submit(MODEL, {});
+
+      expect(handle.requestId).toBe(REQUEST_ID);
+      expect(server.state.requests).toHaveLength(1);
+    });
+  });
+
+  it("bounds a submit acceptance too, once, with the idempotency key on the refusal", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      // 32 MiB with no Content-Length: past the acceptance's own limit.
+      server.state.respond = () => ({ status: 202, chunked: { chunkBytes: CHUNK, chunks: 512 } });
+
+      const err = (await comfy.models
+        .submit(MODEL, {}, { idempotencyKey: "key-1" })
+        .catch((e: unknown) => e)) as ComfyError;
+
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("invalid_response");
+      expect(err.details?.maxEnvelopeBytes).toBe(16 * ENVELOPE_CAP);
+      expect(err.details?.bytesRead).toBeLessThanOrEqual(16 * ENVELOPE_CAP + CHUNK);
+      expect(err.idempotencyKey).toBe("key-1");
+      expect(server.state.requests).toHaveLength(1);
+    });
+  });
+
+  it("names the request on an oversized 200 cancel answer", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = () => ({ status: 200, body: OVERSIZED });
+
+      const err = (await comfy.models
+        .handle(MODEL, REQUEST_ID)
+        .cancel()
+        .catch((e: unknown) => e)) as ComfyError;
+
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("invalid_response");
+      expect(err.details?.maxEnvelopeBytes).toBe(ENVELOPE_CAP);
+      expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
+      expect(server.state.requests).toHaveLength(1);
+    });
+  });
+
+  it("keeps the typed router error on an oversized cancel error envelope", async () => {
+    for (const variant of variants) {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = () => ({
+          status: 404,
+          errorType: "request_not_found",
+          ...variant.oversized,
+        });
+
+        const err = (await comfy.models
+          .handle(MODEL, REQUEST_ID)
+          .cancel()
+          .catch((e: unknown) => e)) as routerErrors.RouterError;
+
+        expect(err).toBeInstanceOf(routerErrors.RequestNotFound);
+        expect(err.errorType).toBe("request_not_found");
+        expect(err.httpStatus).toBe(404);
+        expect(server.state.requests).toHaveLength(1);
+      });
+    }
+  });
+
+  it("rejects with the caller's abort reason when it is a RangeError, mid-body", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      // Headers arrive, then the body stalls: the abort lands mid-read.
+      server.state.stallBody = true;
+      const controller = new AbortController();
+      const reason = new RangeError("stop");
+      setTimeout(() => controller.abort(reason), 200);
+
+      const err = await comfy.models
+        .handle(MODEL, REQUEST_ID)
+        .status({ signal: controller.signal, retry: false })
+        .catch((e: unknown) => e);
+
+      expect(err).toBe(reason);
+    });
+  });
+
+  it("still reads an ordinary 202 submit, 200 status and 204 cancel", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = (request) => {
+        if (request.method === "POST" && request.path === SUBMIT_PATH) {
+          return { status: 202, body: { request_id: REQUEST_ID, status: "IN_QUEUE" } };
+        }
+        if (request.method === "GET" && request.path === STATUS_PATH) {
+          return { status: 200, body: IN_PROGRESS };
+        }
+        if (request.method === "PUT" && request.path === CANCEL_PATH) {
+          return { status: 204 };
+        }
+        return { status: 404, body: { detail: `unscripted ${request.method} ${request.path}` } };
+      };
+
+      const handle = await comfy.models.submit(MODEL, {});
+      expect(handle.requestId).toBe(REQUEST_ID);
+      const update = await handle.status();
+      expect(update.status).toBe("IN_PROGRESS");
+      const cancelled = await handle.cancel();
+      expect(cancelled.status).toBe("");
     });
   });
 });

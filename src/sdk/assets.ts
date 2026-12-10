@@ -14,9 +14,10 @@
 
 import { basename, extname } from "node:path";
 
-import type { Asset as LowAsset, ComfyLow } from "../low/index.js";
-import { ASSET_HANDLE, assetReference, newIdempotencyKey } from "./core.js";
-import { translate } from "./exceptions.js";
+import { ApiError, type Asset as LowAsset, type ComfyLow } from "../low/index.js";
+import { normalizeProjectId } from "../low/projectId.js";
+import { ASSET_HANDLE, assetReference, CHECK_PLACEMENT, newIdempotencyKey } from "./core.js";
+import { ComfyError, translate } from "./exceptions.js";
 import { hashBytes, hashFile } from "./hashing.js";
 
 const DEFAULT_CONTENT_TYPE = "application/octet-stream";
@@ -61,6 +62,43 @@ interface Source {
 
 function noOpener(): Promise<Blob> {
   throw new Error("this asset is already committed; nothing to upload");
+}
+
+function projectMismatch(belongs: string | null, used: string | null): ComfyError {
+  const name = (p: string | null) =>
+    p === null ? "the workspace's default project" : `project ${JSON.stringify(p)}`;
+  return new ComfyError(
+    `this asset handle belongs to ${name(belongs)} and cannot be used in` +
+      ` ${name(used)}; create a new handle for that project`,
+    { code: "asset_project_mismatch" },
+  );
+}
+
+interface InFlightCommit {
+  project: string | null;
+  promise: Promise<string>;
+  controller: AbortController;
+  waiters: number;
+}
+
+/** `promise`, or `signal`'s reason once it aborts first; `promise` keeps running. */
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 function fileSource(path: string): Source {
@@ -110,23 +148,38 @@ function blobPart(data: Uint8Array): Uint8Array<ArrayBuffer> {
  * deduped against the server, and uploaded only on first use — either when
  * you {@link Asset.commit} explicitly, or when a workflow referencing it is
  * submitted. Assign one to a node input via `workflow.setInput(...)` and it
- * is substituted as a `core/ASSET` reference.
+ * is substituted as a `core/ASSET` reference. A handle resolves to a filename
+ * on the server, so it must be set on an input that takes one — a loader
+ * node's file widget — whose output is then linked into the consuming node.
+ * Nothing validates that: a handle set directly on an IMAGE/VIDEO/AUDIO/MASK
+ * socket is accepted at submit and fails at execution, because the node
+ * receives a string.
  */
 export class Asset {
   readonly [ASSET_HANDLE] = true as const;
 
   private readonly low: ComfyLow;
   private readonly source: Source;
+  private readonly projectId?: string;
   private readonly idempotencyKey = newIdempotencyKey();
+  /** In-flight commit, shared by concurrent callers into the same project. */
+  private committing?: InFlightCommit;
+  /**
+   * The project this handle belongs to: set when it commits, or right before
+   * its first `POST /assets` (which sends the fixed `idempotencyKey`). The
+   * asset and the key belong to that project only.
+   */
+  private boundProject?: { value: string | null };
   private hashValue?: string;
   private idValue?: string;
   private createdNewValue: boolean | null = null;
   private jobIdValue?: string;
   private expiresAtValue?: string;
 
-  constructor(low: ComfyLow, source: Source) {
+  constructor(low: ComfyLow, source: Source, options: { projectId?: string } = {}) {
     this.low = low;
     this.source = source;
+    this.projectId = normalizeProjectId(options.projectId);
   }
 
   /** The asset UUID, or `undefined` while this handle is still uncommitted. */
@@ -144,7 +197,12 @@ export class Asset {
     return this.createdNewValue;
   }
 
-  /** ID of the job that produced this asset. `undefined` for an uploaded asset (no producing job) and always `undefined` before commit. */
+  /**
+   * ID of the job that produced this asset. `undefined` for an asset no job
+   * produced, such as a fresh upload, and always `undefined` before commit.
+   * An upload whose file path and bytes match an existing job output resolves
+   * to that output, so it carries the output's job.
+   */
   get jobId(): string | undefined {
     return this.jobIdValue;
   }
@@ -173,29 +231,141 @@ export class Asset {
     this.expiresAtValue = asset.expires_at ?? undefined;
   }
 
-  /** Force the hash/dedup/upload now; return the asset UUID. */
+  /**
+   * Force the hash/dedup/upload now; return the asset UUID. Uploads into the
+   * handle's own `projectId` when it has one, else the client's default.
+   */
   async commit(signal?: AbortSignal): Promise<string> {
-    if (this.idValue !== undefined) return this.idValue;
+    return this.commitInto(this.projectId, signal, false);
+  }
+
+  /**
+   * `projectId`: `undefined` uses this handle's client default; `null` means
+   * no project. `placing`: a job is being created in that project, so a handle
+   * that belongs to another project is refused even when committed; a plain
+   * read of a committed handle just returns its id.
+   */
+  private async commitInto(
+    projectId: string | null | undefined,
+    signal: AbortSignal | undefined,
+    placing: boolean,
+  ): Promise<string> {
+    const project = projectId === undefined ? (this.low.projectId ?? null) : projectId;
+    for (;;) {
+      if (this.idValue !== undefined && !placing) return this.idValue;
+      this.checkProject(project);
+      if (this.idValue !== undefined) return this.idValue;
+      const inFlight = this.committing;
+      if (inFlight === undefined) break;
+      if (inFlight.project === project && !inFlight.controller.signal.aborted) {
+        return this.join(inFlight, signal);
+      }
+      // Another project's commit, or one every caller abandoned: let it
+      // settle, then act as a later commit would.
+      await raceAbort(
+        inFlight.promise.catch(() => undefined),
+        signal,
+      );
+    }
+    // The shared upload has its own signal, aborted only once every caller
+    // waiting on it has aborted, so one caller cannot cancel another's.
+    const controller = new AbortController();
+    const inFlight: InFlightCommit = {
+      project,
+      controller,
+      waiters: 0,
+      promise: this.upload(project, controller.signal),
+    };
+    this.committing = inFlight;
+    const clear = () => {
+      if (this.committing === inFlight) this.committing = undefined;
+    };
+    inFlight.promise.then(clear, clear);
+    return this.join(inFlight, signal);
+  }
+
+  private async join(inFlight: InFlightCommit, signal?: AbortSignal): Promise<string> {
+    inFlight.waiters += 1;
+    try {
+      return await raceAbort(inFlight.promise, signal);
+    } finally {
+      inFlight.waiters -= 1;
+      if (inFlight.waiters === 0) inFlight.controller.abort(signal?.reason);
+    }
+  }
+
+  private async upload(project: string | null, signal?: AbortSignal): Promise<string> {
     const digest = await this.hash();
     const asset = await translate(async () => {
-      if (await this.low.headAssetByHash(digest, { signal })) {
-        return this.low.assetFromHash(digest, { filePath: this.source.filePath, signal });
-      }
+      const existing = await this.existing(digest, project, signal);
+      if (existing !== undefined) return existing;
       const blob = await this.source.opener();
+      this.boundProject = { value: project };
       return this.low.postAssets(blob, this.source.contentType, this.source.filePath, {
         expectedHash: digest,
         idempotencyKey: this.idempotencyKey,
+        projectId: project,
         signal,
       });
     });
+    this.boundProject = { value: project };
     this.adopt(asset);
-    return this.idValue!;
+    return asset.id;
   }
 
-  /** The `core/ASSET` object (commits first if needed). */
-  async asReference(signal?: AbortSignal) {
-    await this.commit(signal);
-    return assetReference(this.idValue!, { hash: this.hashValue, filePath: this.source.filePath });
+  /** Throws `asset_project_mismatch` if this handle cannot be used in a job in `projectId`. */
+  [CHECK_PLACEMENT](projectId: string | null): void {
+    if (this.projectId !== undefined && this.projectId !== projectId) {
+      throw projectMismatch(this.projectId, projectId);
+    }
+    this.checkProject(projectId);
+  }
+
+  private checkProject(project: string | null): void {
+    const bound = this.boundProject;
+    if (bound !== undefined && bound.value !== project) throw projectMismatch(bound.value, project);
+  }
+
+  /** The asset minted over bytes the server already has, or `undefined`. */
+  private async existing(
+    digest: string,
+    project: string | null,
+    signal?: AbortSignal,
+  ): Promise<LowAsset | undefined> {
+    const filePath = this.source.filePath;
+    if (project === null) {
+      if (!(await this.low.headAssetByHash(digest, { projectId: null, signal }))) return undefined;
+    }
+    // With a project, from-hash replaces HEAD: HEAD answers a project refusal
+    // with no body (a 404 reads as "absent", a 403 loses its code). Only
+    // `blob_not_found` means "upload"; without a project it covers bytes
+    // evicted between HEAD and from-hash.
+    try {
+      return await this.low.assetFromHash(digest, { filePath, projectId: project, signal });
+    } catch (exc) {
+      if (exc instanceof ApiError && exc.code === "blob_not_found") return undefined;
+      throw exc;
+    }
+  }
+
+  /**
+   * The `core/ASSET` object (commits first if needed). With
+   * `options.projectId` — the project of the job being submitted (`null`: the
+   * workspace's default project) — the handle is placed in that project: an
+   * uncommitted handle uploads there, and a handle whose own `projectId` or
+   * binding names another project throws `asset_project_mismatch`, since a
+   * job reads assets only from its own project. Without it, this is a plain
+   * read.
+   */
+  async asReference(signal?: AbortSignal, options: { projectId?: string | null } = {}) {
+    const callProject = options.projectId === null ? null : normalizeProjectId(options.projectId);
+    if (callProject === undefined) {
+      const id = await this.commitInto(this.projectId, signal, false);
+      return assetReference(id, { hash: this.hashValue, filePath: this.source.filePath });
+    }
+    this[CHECK_PLACEMENT](callProject);
+    const id = await this.commitInto(callProject, signal, true);
+    return assetReference(id, { hash: this.hashValue, filePath: this.source.filePath });
   }
 
   /**
@@ -252,16 +422,19 @@ export class AssetFactory {
    * that stays lazy end to end: nothing is read, hashed, or uploaded until
    * the asset is actually used.
    */
-  fromFile(path: string): Asset {
-    return new Asset(this.low, fileSource(path));
+  fromFile(path: string, options: { projectId?: string } = {}): Asset {
+    return new Asset(this.low, fileSource(path), options);
   }
 
   /**
    * A handle to bytes already in memory. Supply `filename`/`contentType` when
    * the server should see something more specific than the defaults.
    */
-  fromBytes(data: Uint8Array, options: { filename?: string; contentType?: string } = {}): Asset {
-    return new Asset(this.low, bytesSource(data, options.filename, options.contentType));
+  fromBytes(
+    data: Uint8Array,
+    options: { filename?: string; contentType?: string; projectId?: string } = {},
+  ): Asset {
+    return new Asset(this.low, bytesSource(data, options.filename, options.contentType), options);
   }
 
   /**
@@ -271,10 +444,11 @@ export class AssetFactory {
    */
   async fromStream(
     stream: ReadableStream<Uint8Array> | NodeJS.ReadableStream,
-    options: { filename?: string; contentType?: string } = {},
+    options: { filename?: string; contentType?: string; projectId?: string } = {},
   ): Promise<Asset> {
+    normalizeProjectId(options.projectId); // fail before buffering the stream
     const data = await bufferStream(stream);
-    return new Asset(this.low, bytesSource(data, options.filename, options.contentType));
+    return new Asset(this.low, bytesSource(data, options.filename, options.contentType), options);
   }
 
   /**
@@ -285,7 +459,11 @@ export class AssetFactory {
    * imposed on the body transfer; pass `signal` to cancel it. A non-2xx
    * response throws a plain `Error` containing the HTTP status.
    */
-  async fromUrl(url: string, options: { signal?: AbortSignal } = {}): Promise<Asset> {
+  async fromUrl(
+    url: string,
+    options: { signal?: AbortSignal; projectId?: string } = {},
+  ): Promise<Asset> {
+    normalizeProjectId(options.projectId); // fail before downloading
     // Normalized because low.request recognizes an absolute URL by a
     // case-sensitive "http" prefix; an uppercase scheme would otherwise be
     // joined to baseUrl and fetched from the wrong host.
@@ -301,7 +479,7 @@ export class AssetFactory {
     const data = new Uint8Array(await response.arrayBuffer());
     const filename = basename(target.pathname) || "download.bin";
     const contentType = response.headers.get("Content-Type")?.split(";")[0] || undefined;
-    return new Asset(this.low, bytesSource(data, filename, contentType));
+    return new Asset(this.low, bytesSource(data, filename, contentType), options);
   }
 
   /** Rehydrate an already-committed asset by UUID. */

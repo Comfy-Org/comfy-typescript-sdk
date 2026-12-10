@@ -39,20 +39,34 @@ export interface RecordedRequest {
   path: string;
   body: string;
   idempotencyKey: string | null;
+  /** The request's `Accept` header, or `null` when it sent none. */
+  accept: string | null;
+  /** The request's `Prefer` header (RFC 7240), or `null` when it sent none. */
+  prefer: string | null;
 }
 
 /** A scripted answer from {@link RouterServerState.respond}. */
 export interface ScriptedResponse {
   status: number;
-  /** A string is sent verbatim (for non-JSON fixtures); anything else is
-   * JSON-encoded. Omitted sends an empty body. */
+  /** A `Uint8Array` is sent byte for byte (a binary fixture), a string
+   * verbatim (for non-JSON fixtures); anything else is JSON-encoded. Omitted
+   * sends an empty body. */
   body?: unknown;
+  /** `Content-Type`; omitted keeps {@link RouterServerState.contentType},
+   * `null` omits the header. */
+  contentType?: string | null;
   /** `X-Comfy-Request-Id`; omitted keeps {@link RouterServerState.requestId}. */
   requestId?: string | null;
   /** `X-Comfy-Error-Type`; omitted keeps {@link RouterServerState.errorType}. */
   errorType?: string | null;
-  /** Extra response headers — `Retry-After` is the one the queue needs. */
-  headers?: Record<string, string>;
+  /** Extra response headers — `Retry-After` is the one the queue needs. An
+   * array sends the header once per value, as a repeated header line. */
+  headers?: Record<string, string | string[]>;
+  /** Send N chunks of `chunkBytes` bytes of `a` each with NO `Content-Length`
+   * in place of {@link body} — the per-response form of
+   * {@link RouterServerState.chunkedBody}, for a size the client can learn
+   * only by reading. */
+  chunked?: { chunkBytes: number; chunks: number };
 }
 
 export interface RouterServerState {
@@ -135,10 +149,21 @@ export interface RouterServerState {
    * When true, the response that finally succeeds carries
    * `Idempotent-Replayed: true` — what a real Router sends when the answer came
    * off the record held against the `Idempotency-Key` rather than from running
-   * the model again. Nothing in the SDK branches on it; it is here so a collect
-   * test can assert the fixture really is the replay it claims to be.
+   * the model again. The SDK reads it as `RunResult.replayed`, so a collect
+   * test asserts both that the fixture really is the replay it claims to be and
+   * that the flag reached the caller. Only `true` is expressible here because
+   * only `true` is what Router sends; a test that needs the header carrying
+   * some OTHER value scripts it through {@link RouterServerState.respond}.
    */
   idempotentReplayed: boolean;
+  /**
+   * `X-Comfy-Credits-Used` on the ordinary response, or `null` to omit the
+   * header entirely. Present-and-absent are different fixture shapes, not a
+   * detail: the client reads ABSENCE as "Router reported no cost" and a
+   * present `"0"` as a reported cost of zero, so a stub that defaulted this
+   * to `"0"` could not tell the two apart.
+   */
+  creditsUsed: string | null;
   /**
    * Destroy the socket of the first N requests without answering at all — a
    * transport failure rather than an HTTP one, which the client sees as a
@@ -231,6 +256,7 @@ function defaultState(): RouterServerState {
     failErrorType: null,
     failRetryAfter: null,
     idempotentReplayed: false,
+    creditsUsed: null,
     resetTimes: 0,
     respond: null,
     resetAfterFail: false,
@@ -356,6 +382,8 @@ export class RouterStubServer {
       path: state.lastPath ?? "",
       body: raw,
       idempotencyKey: state.lastIdempotencyKey,
+      accept: state.lastAccept,
+      prefer: header(req, "prefer"),
     };
     state.requests.push(recorded);
 
@@ -446,6 +474,7 @@ export class RouterStubServer {
     // anything.
     if (state.retryAfter !== null) headers["Retry-After"] = state.retryAfter;
     if (state.idempotentReplayed) headers["Idempotent-Replayed"] = "true";
+    if (state.creditsUsed !== null) headers["X-Comfy-Credits-Used"] = state.creditsUsed;
 
     if (state.stallBody) {
       // A Content-Length the body never reaches, so the client keeps reading.
@@ -482,13 +511,30 @@ export class RouterStubServer {
         if (scripted.errorType === null) delete scriptedHeaders["X-Comfy-Error-Type"];
         else scriptedHeaders["X-Comfy-Error-Type"] = scripted.errorType;
       }
+      if (scripted.contentType !== undefined) {
+        if (scripted.contentType === null) delete scriptedHeaders["Content-Type"];
+        else scriptedHeaders["Content-Type"] = scripted.contentType;
+      }
+      if (scripted.chunked !== undefined) {
+        res.writeHead(scripted.status, scriptedHeaders);
+        const chunk = Buffer.alloc(scripted.chunked.chunkBytes, 0x61);
+        for (let i = 0; i < scripted.chunked.chunks; i += 1) {
+          if (!(await writeChunk(res, chunk))) return;
+        }
+        res.end();
+        return;
+      }
       if (scripted.body === undefined) {
         res.writeHead(scripted.status, scriptedHeaders);
         res.end();
         return;
       }
       const scriptedBody =
-        typeof scripted.body === "string" ? scripted.body : JSON.stringify(scripted.body);
+        scripted.body instanceof Uint8Array
+          ? Buffer.from(scripted.body.buffer, scripted.body.byteOffset, scripted.body.byteLength)
+          : typeof scripted.body === "string"
+            ? scripted.body
+            : JSON.stringify(scripted.body);
       scriptedHeaders["Content-Length"] = String(Buffer.byteLength(scriptedBody));
       res.writeHead(scripted.status, scriptedHeaders);
       res.end(scriptedBody);

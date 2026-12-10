@@ -5,6 +5,9 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import {
+  BudgetCheckUnavailable,
+  BudgetExceeded,
+  ByokCredentialRejected,
   Cancelled,
   ClientDisconnected,
   ConcurrencyLimitExceeded,
@@ -20,12 +23,16 @@ import {
   NotEnabled,
   ProviderError,
   ProviderTimeout,
+  QueueBacklogFull,
   QueueTimeout,
   RateLimited,
+  REFUSAL_SUBJECT_HEADER,
+  REFUSAL_SUBJECTS,
   REQUEST_ERROR_TYPES,
   REQUEST_ID_HEADER,
   parseRetryAfter,
   RequestNotFound,
+  ResultExpired,
   RETRY_AFTER_HEADER,
   ROUTER_ERROR_TYPES,
   RouterError,
@@ -44,6 +51,8 @@ const CLASSES: Array<[RouterErrorType, typeof RouterError]> = [
   ["provider_error", ProviderError],
   ["provider_timeout", ProviderTimeout],
   ["insufficient_credits", InsufficientCredits],
+  ["budget_exceeded", BudgetExceeded],
+  ["budget_check_unavailable", BudgetCheckUnavailable],
   ["model_not_found", ModelNotFound],
   ["unauthorized", Unauthorized],
   ["forbidden", Forbidden],
@@ -57,6 +66,9 @@ const CLASSES: Array<[RouterErrorType, typeof RouterError]> = [
   ["cancelled", Cancelled],
   ["queue_timeout", QueueTimeout],
   ["request_not_found", RequestNotFound],
+  ["queue_backlog_full", QueueBacklogFull],
+  ["result_expired", ResultExpired],
+  ["byok_credential_rejected", ByokCredentialRejected],
 ];
 
 /**
@@ -80,11 +92,22 @@ async function raise(response: Response): Promise<never> {
 }
 
 describe("the closed error-type set", () => {
-  it("is the six request-level buckets plus the twelve transport-level ones", () => {
-    expect(REQUEST_ERROR_TYPES).toHaveLength(6);
-    expect(TRANSPORT_ERROR_TYPES).toHaveLength(12);
-    expect(ROUTER_ERROR_TYPES).toEqual([...REQUEST_ERROR_TYPES, ...TRANSPORT_ERROR_TYPES]);
-    expect(new Set(ROUTER_ERROR_TYPES).size).toBe(18);
+  it("is the eight request-level buckets plus the fifteen transport-level ones", () => {
+    expect(REQUEST_ERROR_TYPES).toHaveLength(8);
+    expect(TRANSPORT_ERROR_TYPES).toHaveLength(15);
+    expect(new Set(ROUTER_ERROR_TYPES).size).toBe(23);
+    // The whole set is the two tiers and nothing else, and each tier keeps its
+    // own order inside it. It is not `[...REQUEST, ...TRANSPORT]`: the contract
+    // lists the transport-level `budget_check_unavailable` among the
+    // request-level buckets and `byok_credential_rejected`, a request-level
+    // bucket, after the transport-level ones, and
+    // `router-spec-coverage.test.ts` pins that order.
+    expect([...ROUTER_ERROR_TYPES].sort()).toEqual(
+      [...REQUEST_ERROR_TYPES, ...TRANSPORT_ERROR_TYPES].sort(),
+    );
+    const inTier = (tier: readonly string[]) => ROUTER_ERROR_TYPES.filter((t) => tier.includes(t));
+    expect(inTier(REQUEST_ERROR_TYPES)).toEqual([...REQUEST_ERROR_TYPES]);
+    expect(inTier(TRANSPORT_ERROR_TYPES)).toEqual([...TRANSPORT_ERROR_TYPES]);
   });
 
   it("has exactly one class per bucket, and no class outside it", () => {
@@ -234,6 +257,17 @@ describe("toRouterError", () => {
     },
   );
 
+  it("carries a string body code as refusalCode, and null when the body has none", () => {
+    const headers = new Headers({ [ERROR_TYPE_HEADER]: "rate_limited" });
+    expect(toRouterError(429, headers, { detail: "slow down" }).refusalCode).toBeNull();
+    expect(toRouterError(429, headers, null).refusalCode).toBeNull();
+    expect(toRouterError(429, headers, { code: 7 }).refusalCode).toBeNull();
+    expect(toRouterError(429, headers, { code: "router.realtime.rate_limited" }).refusalCode).toBe(
+      "router.realtime.rate_limited",
+    );
+    expect(new RouterError("x").refusalCode).toBeNull();
+  });
+
   it("reads the bucket off the header even when the body disagrees", () => {
     // The header is the contract: the 422 body carries no error_type at all,
     // so a body field can never be the primary source.
@@ -278,6 +312,158 @@ describe("toRouterError", () => {
     expect(toRouterError(504, headerless, null)).toBeInstanceOf(ProviderTimeout);
   });
 
+  it("tells byok_credential_rejected from unauthorized on a 401 by the header alone", () => {
+    // Both answer `401`. The first says the provider refused the key the caller
+    // supplied for it, the second that the Comfy credential was missing or bad,
+    // so a caller who rotates the wrong key gets nowhere. A header-less `401`
+    // keeps reading as `unauthorized`, as the status table above has always
+    // said, because it carries no evidence of which one it is.
+    const byok = toRouterError(
+      401,
+      new Headers({ [ERROR_TYPE_HEADER]: "byok_credential_rejected" }),
+      {
+        detail: "The provider rejected the key supplied for this call.",
+      },
+    );
+    expect(byok).toBeInstanceOf(ByokCredentialRejected);
+    expect(byok).toBeInstanceOf(RouterError);
+    expect(byok).not.toBeInstanceOf(Unauthorized);
+    expect(byok.errorType).toBe("byok_credential_rejected");
+    expect(byok.httpStatus).toBe(401);
+    expect(toRouterError(401, new Headers(), null)).toBeInstanceOf(Unauthorized);
+  });
+
+  it("tells budget_exceeded from insufficient_credits on a 402 by the header alone", () => {
+    // Both answer `402`. The first says a hard spend cap stopped the call, the
+    // second that the workspace is out of credits, so a caller who tops up
+    // credits for a cap breach gets nowhere. A header-less `402` keeps reading
+    // as `insufficient_credits`, as the status table has always said.
+    const capped = toRouterError(402, new Headers({ [ERROR_TYPE_HEADER]: "budget_exceeded" }), {
+      detail: "A hard spend cap has been reached.",
+      error_type: "budget_exceeded",
+    });
+    expect(capped).toBeInstanceOf(BudgetExceeded);
+    expect(capped).toBeInstanceOf(RouterError);
+    expect(capped).not.toBeInstanceOf(InsufficientCredits);
+    expect(capped.errorType).toBe("budget_exceeded");
+    expect(capped.httpStatus).toBe(402);
+    expect(capped.message).toBe("A hard spend cap has been reached.");
+    expect(toRouterError(402, new Headers(), null)).toBeInstanceOf(InsufficientCredits);
+  });
+
+  it("reads a budget_exceeded body's budget detail, keeping only what it carried", () => {
+    // A non-Owner sees the three required fields and nothing else: the
+    // identifiers, mode and amounts are absent, and absent must stay absent —
+    // not `undefined`-valued keys, and never a zero that reads as "nothing spent".
+    const visible = { scope_kind: "workspace", resets_at: "2026-12-01T00:00:00Z", set_by: "owner" };
+    const capped = toRouterError(402, new Headers({ [ERROR_TYPE_HEADER]: "budget_exceeded" }), {
+      detail: "A hard spend cap has been reached.",
+      error_type: "budget_exceeded",
+      budget: visible,
+      blocking_budgets: [
+        visible,
+        // Dropped whole: a required field is missing or mistyped.
+        { scope_kind: "workspace", resets_at: "2026-12-01T00:00:00Z" },
+        { ...visible, set_by: 7 },
+        // Dropped whole: blank says no more than absent does.
+        { ...visible, scope_kind: "" },
+        { ...visible, set_by: "  " },
+        "workspace",
+        null,
+        // Kept, minus the optional fields that are not what the contract says.
+        { ...visible, id: 9, mode: "hard", spent_micro_usd: 2 ** 53, limit_credits: 1.5 },
+      ],
+    });
+    expect(capped).toBeInstanceOf(BudgetExceeded);
+    const { budget, blockingBudgets } = capped as BudgetExceeded;
+    const expected = { scopeKind: "workspace", resetsAt: "2026-12-01T00:00:00Z", setBy: "owner" };
+    expect(budget).toStrictEqual(expected);
+    expect(Object.keys(budget ?? {})).toEqual(["scopeKind", "resetsAt", "setBy"]);
+    expect(blockingBudgets).toStrictEqual([expected, { ...expected, mode: "hard" }]);
+    expect(Object.isFrozen(budget)).toBe(true);
+    expect(Object.isFrozen(blockingBudgets)).toBe(true);
+    expect(blockingBudgets.every((b) => Object.isFrozen(b))).toBe(true);
+  });
+
+  it("leaves budget undefined and blockingBudgets empty when the body carries no detail", () => {
+    for (const body of [
+      null,
+      { error_type: "budget_exceeded" },
+      { budget: "workspace", blocking_budgets: { scope_kind: "workspace" } },
+    ]) {
+      const capped = toRouterError(
+        402,
+        new Headers({ [ERROR_TYPE_HEADER]: "budget_exceeded" }),
+        body,
+      ) as BudgetExceeded;
+      expect(capped, JSON.stringify(body)).toBeInstanceOf(BudgetExceeded);
+      expect(capped.budget).toBeUndefined();
+      expect(capped.blockingBudgets).toEqual([]);
+    }
+    // Built by hand, as an integrator's test double would be.
+    const bare = new BudgetExceeded("capped");
+    expect(bare.budget).toBeUndefined();
+    expect(bare.blockingBudgets).toEqual([]);
+  });
+
+  it("copies and freezes the budget detail a hand-built BudgetExceeded is given", () => {
+    const budget = { scopeKind: "workspace", resetsAt: "2026-12-01T00:00:00Z", setBy: "owner" };
+    const entry = { ...budget, mode: "hard" };
+    const capped = new BudgetExceeded("capped", { budget, blockingBudgets: [entry] });
+    budget.scopeKind = "user";
+    entry.mode = "soft";
+    expect(capped.budget?.scopeKind).toBe("workspace");
+    expect(capped.blockingBudgets[0]?.mode).toBe("hard");
+    expect(Object.isFrozen(capped.budget)).toBe(true);
+    expect(capped.blockingBudgets.every((b) => Object.isFrozen(b))).toBe(true);
+  });
+
+  it("reads budget detail off a queued completion that reports budget_exceeded", () => {
+    const err = errorFromCompletion(
+      {
+        status: "COMPLETED",
+        error_type: "budget_exceeded",
+        detail: "A hard spend cap has been reached.",
+        budget: { scope_kind: "workspace", resets_at: "2026-12-01T00:00:00Z", set_by: "owner" },
+      },
+      "req_1",
+    );
+    expect(err).toBeInstanceOf(BudgetExceeded);
+    expect((err as BudgetExceeded).budget?.scopeKind).toBe("workspace");
+    expect(err?.httpStatus).toBeNull();
+  });
+
+  it("tells budget_check_unavailable from service_unavailable on a 503, keeping its Retry-After", () => {
+    // Both answer `503` and both clear on their own; the bucket says which
+    // dependency could not answer. The contract asks for a wait of
+    // `Retry-After` first, so the pace must survive onto the error.
+    const unchecked = toRouterError(
+      503,
+      new Headers({ [ERROR_TYPE_HEADER]: "budget_check_unavailable", [RETRY_AFTER_HEADER]: "3" }),
+      { detail: "A hard spend cap could not be checked.", error_type: "budget_check_unavailable" },
+    );
+    expect(unchecked).toBeInstanceOf(BudgetCheckUnavailable);
+    expect(unchecked).not.toBeInstanceOf(ServiceUnavailable);
+    expect(unchecked).not.toBeInstanceOf(BudgetExceeded);
+    expect(unchecked.errorType).toBe("budget_check_unavailable");
+    expect(unchecked.httpStatus).toBe(503);
+    expect(unchecked.retryAfter).toBe(3);
+    // A header-less 503 still raises the base class: see the no-mapping test.
+    expect(toRouterError(503, new Headers(), null).constructor).toBe(RouterError);
+  });
+
+  it("raises ResultExpired for a 410 that names result_expired, and is not request_not_found", () => {
+    const expired = toRouterError(410, new Headers({ [ERROR_TYPE_HEADER]: "result_expired" }), {
+      detail: "The result is no longer stored.",
+    });
+    expect(expired).toBeInstanceOf(ResultExpired);
+    expect(expired).toBeInstanceOf(RouterError);
+    expect(expired).not.toBeInstanceOf(RequestNotFound);
+    expect(expired.errorType).toBe("result_expired");
+    expect(expired.httpStatus).toBe(410);
+    expect(expired.message).toBe("The result is no longer stored.");
+  });
+
   it("raises the base RouterError, with no bucket, for a status with no mapping", () => {
     // A status the table deliberately does not name carries no evidence of
     // which bucket it is, so the SDK says so rather than guessing. There is
@@ -293,7 +479,9 @@ describe("toRouterError", () => {
     //   array and has no `error_type`), so a header-less one is ambiguous.
     // - 503 from an intermediary is not Router's own `service_unavailable`.
     // - 500 is not automatically Router's `internal_error` either.
-    for (const status of [400, 422, 503, 500, 418]) {
+    // - 410 names `result_expired` only on the header, and the Python SDK's
+    //   table maps no `410` either.
+    for (const status of [400, 422, 503, 500, 418, 410]) {
       const err = toRouterError(status, new Headers(), null);
       expect(err.constructor, `HTTP ${String(status)} should raise the base class`).toBe(
         RouterError,
@@ -734,5 +922,159 @@ describe("Retry-After", () => {
     expect(refused).toBeInstanceOf(InvalidInput);
     expect(refused.retryAfter).toBeNull();
     expect(new RouterError("boom").retryAfter).toBeNull();
+  });
+});
+
+describe("refusalSubject", () => {
+  const policyHeaders = (extra: Record<string, string> = {}) =>
+    new Headers({ [ERROR_TYPE_HEADER]: "content_policy_violation", ...extra });
+
+  it("documents the ten subjects the upstream Router contract lists", () => {
+    expect(REFUSAL_SUBJECTS).toEqual([
+      "input",
+      "output",
+      "input_text",
+      "input_image",
+      "input_video",
+      "input_audio",
+      "output_text",
+      "output_image",
+      "output_video",
+      "output_audio",
+    ]);
+  });
+
+  it("reads the header, which wins over the body when the two disagree", async () => {
+    const err = await raise(
+      stubErrorResponse(
+        400,
+        {
+          detail: "The provider refused the request.",
+          error_type: "content_policy_violation",
+          refusal_subject: "input_image",
+        },
+        {
+          [ERROR_TYPE_HEADER]: "content_policy_violation",
+          [REFUSAL_SUBJECT_HEADER]: "output_audio",
+        },
+      ),
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ContentPolicyViolation);
+    expect((err as ContentPolicyViolation).refusalSubject).toBe("output_audio");
+  });
+
+  it("falls back to the body's refusal_subject when the header is absent", () => {
+    const err = toRouterError(400, policyHeaders(), {
+      detail: "refused",
+      error_type: "content_policy_violation",
+      refusal_subject: "input_text",
+    });
+    expect(err).toBeInstanceOf(ContentPolicyViolation);
+    expect(err.refusalSubject).toBe("input_text");
+  });
+
+  it("falls through an empty header to the body, as the bucket does", () => {
+    const err = toRouterError(400, policyHeaders({ [REFUSAL_SUBJECT_HEADER]: "" }), {
+      refusal_subject: "output_video",
+    });
+    expect(err.refusalSubject).toBe("output_video");
+  });
+
+  it("is null when neither the header nor the body names one", () => {
+    const err = toRouterError(400, policyHeaders(), { detail: "refused" });
+    expect(err).toBeInstanceOf(ContentPolicyViolation);
+    expect(err.refusalSubject).toBeNull();
+    expect(new ContentPolicyViolation("refused").refusalSubject).toBeNull();
+    expect(new RouterError("x").refusalSubject).toBeNull();
+  });
+
+  it("trims the value, and falls through a blank header to the body", () => {
+    // Not `new Headers()`: its constructor strips leading and trailing
+    // whitespace from values, which would hide whether the reader trims at all.
+    const rawHeaders = (value: string) => ({
+      get: (name: string) => {
+        const key = name.toLowerCase();
+        if (key === ERROR_TYPE_HEADER.toLowerCase()) return "content_policy_violation";
+        return key === REFUSAL_SUBJECT_HEADER.toLowerCase() ? value : null;
+      },
+    });
+    const trimmed = toRouterError(400, rawHeaders(" output_audio "), {});
+    expect(trimmed.refusalSubject).toBe("output_audio");
+    const blank = toRouterError(400, rawHeaders("   "), {
+      refusal_subject: "input_image",
+    });
+    expect(blank.refusalSubject).toBe("input_image");
+    expect(
+      toRouterError(400, policyHeaders(), { refusal_subject: "  " }).refusalSubject,
+    ).toBeNull();
+  });
+
+  it("treats a repeated header, which Headers.get comma-joins, as naming no subject", () => {
+    const headers = policyHeaders();
+    headers.append(REFUSAL_SUBJECT_HEADER, "input_image");
+    headers.append(REFUSAL_SUBJECT_HEADER, "output_audio");
+    expect(toRouterError(400, headers, {}).refusalSubject).toBeNull();
+    expect(toRouterError(400, headers, { refusal_subject: "output_audio" }).refusalSubject).toBe(
+      "output_audio",
+    );
+  });
+
+  it("reads a repeat of the same subject as that subject", () => {
+    const headers = policyHeaders();
+    headers.append(REFUSAL_SUBJECT_HEADER, "input_image");
+    headers.append(REFUSAL_SUBJECT_HEADER, "input_image");
+    expect(toRouterError(400, headers, {}).refusalSubject).toBe("input_image");
+    expect(
+      toRouterError(400, policyHeaders(), { refusal_subject: "a, b" }).refusalSubject,
+    ).toBeNull();
+    expect(
+      toRouterError(400, policyHeaders(), { refusal_subject: ", " }).refusalSubject,
+    ).toBeNull();
+  });
+
+  it("ignores a body refusal_subject that is not a string", () => {
+    const err = toRouterError(400, policyHeaders(), { refusal_subject: 3 });
+    expect(err.refusalSubject).toBeNull();
+  });
+
+  it("passes a subject this release does not know through verbatim", () => {
+    const fromHeader = toRouterError(
+      400,
+      policyHeaders({ [REFUSAL_SUBJECT_HEADER]: "input_3d_mesh" }),
+      {},
+    );
+    expect(fromHeader.refusalSubject).toBe("input_3d_mesh");
+    const fromBody = toRouterError(400, policyHeaders(), { refusal_subject: "output_hologram" });
+    expect(fromBody.refusalSubject).toBe("output_hologram");
+  });
+
+  it("rides on the base class too, so an unknown bucket keeps it", () => {
+    const err = toRouterError(
+      400,
+      new Headers({
+        [ERROR_TYPE_HEADER]: "some_future_bucket",
+        [REFUSAL_SUBJECT_HEADER]: "output_image",
+      }),
+      {},
+    );
+    expect(err.constructor).toBe(RouterError);
+    expect(err.refusalSubject).toBe("output_image");
+  });
+
+  it("is never set by the 422 validation shape, whose body is a detail[] array", () => {
+    const err = toRouterError(422, new Headers({ [ERROR_TYPE_HEADER]: "invalid_input" }), {
+      detail: [{ loc: ["body", "prompt"], msg: "Field required", type: "missing" }],
+    });
+    expect(err).toBeInstanceOf(InvalidInput);
+    expect(err.refusalSubject).toBeNull();
+  });
+
+  it("is read off a queued completion's body when it carries one", () => {
+    const err = errorFromCompletion(
+      { error_type: "content_policy_violation", refusal_subject: "output_audio" },
+      "req-queued",
+    );
+    expect(err).toBeInstanceOf(ContentPolicyViolation);
+    expect(err?.refusalSubject).toBe("output_audio");
   });
 });

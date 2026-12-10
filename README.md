@@ -38,11 +38,13 @@ JavaScript is async-native).
 import { Comfy } from "@comfyorg/sdk";
 
 const client = new Comfy({ apiKey: "..." }); // Comfy Cloud
+// ...or set COMFY_API_KEY and write `new Comfy()` — the key is optional, the
+// environment variable is the fallback.
 // COMFY_BASE_URL=http://127.0.0.1:8189 targets a local proxy instead (no key needed)
 
 const wf = await client.workflows.fromFile("workflow_api.json");
 const asset = client.assets.fromFile("photo.png"); // lazy; hashed + uploaded on first use
-wf.setInput("10", "image", asset);
+wf.setInput("10", "image", asset); // "10" is a LoadImage node: bind handles to a loader's file widget
 
 const job = await client.run(wf); // submit, then poll to a terminal state
 await job.getOutputs("13")[0].toFile("out.png");
@@ -68,11 +70,42 @@ await job.getOutputs("13")[0].toFile("out.png");
 
 ## Auth, per surface
 
-| Surface                                                            | Auth                                   |
-| ------------------------------------------------------------------ | -------------------------------------- |
-| Self-hosted proxy (`comfy-api-proxy` in front of your own ComfyUI) | none — do **not** pass `apiKey`        |
-| Comfy Cloud                                                        | `new Comfy({ apiKey: "comfyui-..." })` |
-| Serverless                                                         | `new Comfy({ apiKey: "comfyui-..." })` |
+| Surface                                                            | Auth                                                       |
+| ------------------------------------------------------------------ | ---------------------------------------------------------- |
+| Self-hosted proxy (`comfy-api-proxy` in front of your own ComfyUI) | none — do **not** pass `apiKey`                            |
+| Comfy Cloud                                                        | `new Comfy({ apiKey: "comfyui-..." })`, or `COMFY_API_KEY` |
+| Serverless                                                         | `new Comfy({ apiKey: "comfyui-..." })`, or `COMFY_API_KEY` |
+
+`new Comfy()` resolves its credential at construction, in this order — the same
+order and the same variable the [Python SDK](https://github.com/Comfy-Org/comfy-python-sdk)
+uses, and the same variable `comfy.models.*` reads:
+
+1. The explicit `apiKey` option, when it is a non-blank string.
+2. Otherwise `COMFY_API_KEY` from the environment. Surrounding whitespace is
+   stripped and a blank value counts as unset, so `COMFY_API_KEY=` in a shell
+   profile is not an error, and a key read out of a file brings its trailing
+   newline along harmlessly. It is read **per construction**, so a process can
+   build successive clients under different credentials.
+3. Otherwise, targeting Comfy Cloud — which always requires a key — a
+   `MissingCredentials` thrown **at construction**, naming both ways to supply
+   one. No request is made: a missing credential reported as a server `401`
+   sends you looking at your key's validity instead of at its absence.
+
+Point `COMFY_BASE_URL` at another deployment and step 3 changes: an unresolved
+key is not an error there, and means "send no credentials at all" — a
+self-hosted ComfyUI behind `comfy-api-proxy` legitimately has none. Steps 1
+and 2 do **not** change: a `COMFY_API_KEY` in the environment is sent to
+whatever `COMFY_BASE_URL` names, as the Python SDK does. For a keyless
+deployment, leave `COMFY_API_KEY` unset in that process.
+
+A runtime with no `process` (a browser) never sees the variable, so there the
+`apiKey` option is the only source. `comfy.config({ credentials })` configures
+the `comfy.*` namespace only — deliberately, so a process-global credential
+cannot leak into a multi-tenant server's per-request clients — and does **not**
+configure a class client. `COMFY_API_KEY` is process-global too, though: a
+blank or whitespace-only `apiKey` counts as unset (as in the Python SDK) and
+falls through to it, so a per-request client in a process that sets
+`COMFY_API_KEY` should reject an empty tenant key before constructing.
 
 The client only attaches the `Authorization` header to requests aimed at its
 own target deployment's origin. If the server hands back an absolute URL on a
@@ -206,6 +239,16 @@ classes: `Unauthorized`, `Forbidden`, `InsufficientCredits`, and `NotFound`
 for an ID that names no model. A model-level validation failure keeps its
 per-field detail on `error.details.detail`.
 
+A failure that never got a response — a dropped connection (undici's
+`TypeError` "fetch failed") or an aborted `signal` (`AbortError`) — is not a
+`ComfyError`, but it carries the same `idempotencyKey` as an own property,
+since the key is the only handle on a call the server never answered.
+`requestId` reads `null` on it, and so does `retryAfter` unless `run` was
+collecting, when it is the pace Router named. When several calls share one
+`AbortController`, each rejects with its own copy of `signal.reason` carrying
+its own key, so the error is not `=== signal.reason`; a reason the SDK cannot
+copy faithfully (your own `Error` subclass, say) is re-thrown as is, unkeyed.
+
 An `Idempotency-Key` is sent on every call; one is minted per call unless you pass your own. Every attempt within one call — the first and every retry — sends that same key, so a retry after a lost or 5xx-ed response is a replay rather than a second generation, and a second charge. Supplying your own key extends that across calls: a fresh `run` with a key you already used replays the original result instead of running the model again.
 
 ```ts
@@ -216,9 +259,19 @@ const { data, requestId } = await comfy.models.run(
 );
 ```
 
-`run` accepts a third options argument: `signal`, `timeoutMs`, `maxBytes`, `idempotencyKey`, `retry`, and the provider knobs `modelProvider`, `strictMode`, and `fallbackProvider` (see [Choosing a provider](#choosing-a-provider)).
+`run` accepts a third options argument: `signal`, `timeoutMs`, `maxBytes`, `idempotencyKey`, `retry`, `respondAsync` (below), and the provider knobs `modelProvider`, `strictMode`, and `fallbackProvider` (see [Choosing a provider](#choosing-a-provider)).
 
 The default deadline is **20 minutes** — minutes rather than seconds, because the finished generation is the response and a short default would abort work that had already been paid for. It covers the whole call, retries included, rather than restarting per attempt, which is also why it is twenty and not ten: Comfy's own deadline is ten minutes, so a default of ten would leave nothing for the collect described below. Pass `timeoutMs: null` to disable it, and prefer pairing that with a `signal`.
+
+#### Not holding the connection for a slow model — `respondAsync`
+
+A slow submit-and-poll model can keep `run`'s one HTTP connection open for minutes. `respondAsync: true` asks Comfy to hand such a call off to the queue instead, so no one connection has to stay open for the whole generation: the request carries `Prefer: respond-async` (RFC 7240), and when Comfy honours it — only for models its operators have enabled the handoff for — it answers `202` with `Preference-Applied: respond-async` and a queue handle. `run` then polls that handle (the same status and result reads as `comfy.models.handle`) and resolves to exactly the result it would have returned from a `200`. The polls collect the one generation the `POST` started; they never start or bill another.
+
+```ts
+const { data } = await comfy.models.run("some/slow-model", { prompt }, { respondAsync: true });
+```
+
+It is off by default, and a call without it sends no `Prefer` header and keeps today's `200`. With it, a model the handoff is not enabled for still answers `200`, which `run` returns as usual. `timeoutMs` and `signal` bound the polling too; if either ends the call while the handed-off request is still running, `run` makes one best-effort cancel of it (as `subscribe` does) before rejecting — but not once the queue has reported it finished, since its result is still collectable. Failures keep `run`'s error contract: a handed-off request that fails rejects with the same `ComfyError` the `200` path would raise, and a rejection after the handoff carries the queued request's id on `details.queuedRequestId` for `comfy.models.handle` — except an abort whose `signal.reason` is an object the SDK cannot copy (such as your own `Error` subclass), which is rethrown untouched; re-run under the same `idempotencyKey` to recover the id. Retrying with the same `idempotencyKey` — with or without `respondAsync` — replays the handoff rather than starting a second generation, and `run` follows the replayed handle either way (Router marks the replay `Idempotent-Replayed`, and omits `Preference-Applied` when the retry sent no `Prefer`). Any other `202` that does not carry `Preference-Applied: respond-async` is still raised as `unexpected_response`.
 
 #### How much of a response it will buffer
 
@@ -232,11 +285,11 @@ await comfy.models.run("some/video-model", { prompt }, { maxBytes: 512 * 1024 * 
 await comfy.models.run("some/video-model", { prompt }, { maxBytes: null });
 ```
 
-It is checked twice, because the two checks catch different responses. A `Content-Length` over the cap is refused **before the body is read** and the connection is dropped, so the oversized response is never downloaded rather than downloaded and discarded. The bytes actually read are then counted against the same cap, since a chunked response declares no length at all and a declared one is a claim by the sender rather than a bound on it.
+It is checked twice, because the two checks catch different responses. A `Content-Length` over the cap is refused **before the body is read** and the connection is dropped, so the oversized response is never downloaded rather than downloaded and discarded. The bytes actually read are then counted against the same cap, since a chunked response declares no length at all and a declared one is a claim by the sender rather than a bound on it. The cap governs the **decoded** bytes: for a body `fetch` decompresses (`Content-Encoding` `gzip`, `deflate`, `br` or `zstd`) the `Content-Length` counts the compressed bytes on the wire, so it is not used to refuse early and only the read-side count applies — a compressed response declared past the cap that decodes inside it succeeds. Any other coding, `identity` included, reaches the reader undecoded, and its `Content-Length` still refuses before the read.
 
 A result over the cap raises a `ComfyError` with `code: "response_too_large"`, carrying `maxBytes` and the offending size on `details`. It is **not retried** — it is a verdict about the response rather than a transport failure, and re-asking would re-download the same oversized body on every attempt. Check `details.maxBytes` rather than the code alone if you branch on it: `code` on an error derived from a response is whatever the server's `X-Comfy-Error-Type` said, so an upstream can answer with the same string, and only a cap breach raised here carries `maxBytes`.
 
-The cap never changes what a response _means_. A response `run` is going to retry or collect is classified from its status and headers, and its body is dropped unread — so an intermediary answering a `503` with a huge error page does not turn a retryable failure into a fatal one, and does not abandon a generation the server is still holding behind a `409`/`504`. An error response `run` does hand back is truncated at the cap instead of refused, so an oversized error body still arrives as `Unauthorized`, `InsufficientCredits`, or whatever bucket its status and header name.
+The cap never changes what a response _means_. A response `run` is going to retry or collect is classified from its status and headers, and its body is dropped unread — so an intermediary answering a `503` with a huge error page does not turn a retryable failure into a fatal one, and does not abandon a generation the server is still holding behind a `409`/`504`. An error response `run` does hand back is truncated instead of refused, so an oversized error body still arrives as `Unauthorized`, `InsufficientCredits`, or whatever bucket its status and header name. It is truncated at the cap or at 1 MiB, whichever is larger: a `maxBytes` chosen for small results does not cut short the error envelope a body-only `error_type` or a validation `detail[]` is parsed from, so with `maxBytes: 64` a 2,000-byte error body is still read in full.
 
 #### Retries
 
@@ -363,7 +416,22 @@ The handle carries four operations:
 
 Polling is **poll-authoritative**: there is no stream to reconcile against on this surface, and `events()` is the poll loop rather than SSE. It backs off adaptively, and a `Retry-After` the server names on a poll beats that schedule — the server knows its own pace — capped at 60 seconds so one header cannot park a caller behind it.
 
+The result route's `200` declares the same two branches as the run route's, and `get()` (and `subscribe`) branch on its `Content-Type` exactly as `run` does: a model whose partner answers with its own media type resolves to the [`kind: "binary"`](#binary-results--a-model-that-returns-audio-image-or-video-bytes) arm. Router refuses binary models at submit today, so a queued result is JSON in practice; the binary arm is there for when that changes. The result is read within the same `maxBytes` cap as `run`'s (64 MiB by default, `null` to disable), and `get()` and `subscribe()` both take it per call. A result past the cap rejects with `response_too_large` and stays collectable, so another `get()` with a larger cap can still fetch it. The cap counts decoded bytes, not time or bytes on the wire, and unlike `run` the queued wait has no default deadline: pass `timeoutMs` or a `signal` to bound a result download that stalls or never decodes to anything. The status and cancel answers are small JSON documents and are read to 1 MiB: one past it rejects with `invalid_response` (naming the limit as `details.maxEnvelopeBytes`, and the request as `details.queuedRequestId`) and is not retried, while an error answer past it is truncated and still raises its typed router error. An explicit `maxBytes` on `get()` or `subscribe()` raises the status read's limit to match (`null` lifts it), so a request whose status answer is that large can still be collected — after a failed `subscribe`, through `comfy.models.handle(model, details.queuedRequestId).get({ maxBytes })`, since a second `subscribe` submits a new request. Submit's successful acceptance, which carries the only copy of the new request's id, is read to 16 MiB, and a refusal carries the call's `idempotencyKey`.
+
 **A `200` is not the same thing as a success here.** The server reports a failed _and_ a cancelled request as `COMPLETED` carrying an `error_type`, so `get()` rejects with the matching typed exception from [`routerErrors`](#router-errors-comfymodelsrun) rather than handing the failure back as a result. `events()` deliberately does not reject **for that case** — a completion carrying an `error_type` is yielded as an observation, because `events()` is a view of the queue's progress and `get()` is the one that collects. It can still reject for reasons that are not the request's own outcome: a transport failure, an exhausted `timeoutMs`, or an aborted `signal`. So keep those handlers; it is only the completion error that arrives as data rather than a throw.
+
+When the server quotes the request on admission, the quote is on `handle.estimate` — a `CostEstimate`, priced in US dollars at Comfy's standard list price (or, for a model billed the cost its vendor reports, from the vendor's published price list):
+
+```ts
+const { estimate } = handle;
+if (estimate?.isExact) console.log(`$${estimate.amount}`);
+else if (estimate?.isEstimated) console.log(`$${estimate.minAmount}–$${estimate.maxAmount}`);
+else if (estimate?.isFree) console.log("free");
+```
+
+Read `isExact` / `isEstimated` / `isFree` / `isUnknown` rather than `source`: `source` is the server's open string, and a value this release does not recognise reads as unknown. An unknown quote's `reason` is `not_quotable`, `unpriced_model`, `byok` (your own provider key — Comfy bills nothing) or `pricing_unavailable` (transient; the run is still charged); read any other value as `not_quotable`. Dollar figures (`amount`, `minAmount`, `maxAmount`) are decimal **strings**, so nothing is rounded; the `*Cents` and `credits` figures are numbers for arithmetic, and `raw` is the object as sent. It is a quote, not the charge: not a price lock — the run is charged at the rates in force when it is rated (`pricingAsOf` says when the quote's rate card was read) — not your contract rate if your workspace has negotiated pricing, and not what a vendor-reported model is billed, which is the cost the vendor reports after the run. `estimate` is `null` when no quote is available: the server sent none, sent one this SDK could not read (the submit still succeeds), the submit was an idempotent replay (the original quote is not stored), or the handle was rebuilt with `comfy.models.handle`. **`null` never means free.**
+
+When a `model_provider` leg will drop native input fields it cannot express, the acceptance says so, and the handle carries it on `handle.droppedParams` — one entry per field and why, read exactly as `run` reads its own `X-Comfy-Router-Dropped-Params`. The queued status and result routes never carry it, so the result `handle.get()` and `comfy.models.subscribe` resolve to carries the acceptance's disclosure on its own `droppedParams`. It is `null` when nothing was said, including on a handle rebuilt with `comfy.models.handle`, and unlike `estimate` an idempotent replay still carries one — but it is the disclosure that submit response received, which Router may recompute on replay, so after a translator update it can differ from what the original submission was told.
 
 Rebuild a handle in another process from the two ids that address the request, with no call made:
 
@@ -393,7 +461,7 @@ const { data } = await comfy.models.subscribe(
 
 The same bound is available on `handle.get()` and `handle.events()`, where it rejects **without** cancelling: the queue is the server's, and a local clock running out says nothing about it. The first poll is always made, so `timeoutMs: 0` reads "look once".
 
-Each `submit` **call** mints one fresh `Idempotency-Key`: two deliberate submits of the same input are two requests, while a transport-level retry inside one call keeps the one key and replays the original acceptance rather than queueing a second generation. Pass `idempotencyKey` to choose it yourself — the case that earns it is a lost response, where the request may have been accepted and its id lost with the reply.
+Each `submit` **call** mints one fresh `Idempotency-Key`: two deliberate submits of the same input are two requests, while a transport-level retry inside one call keeps the one key and replays the original acceptance rather than queueing a second generation. Pass `idempotencyKey` to choose it yourself — the case that earns it is a lost response, where the request may have been accepted and its id lost with the reply. Every failure past the argument checks carries the key the call went out under on `err.idempotencyKey`, a minted one included, the same way `run`'s do.
 
 This surface is **gated server side**. A caller the queue is not switched on for is answered `403 not_enabled`, which arrives as `routerErrors.NotEnabled` — nothing about the request is wrong, and it is terminal, so it is not retried.
 
@@ -410,9 +478,9 @@ asset and handing the model the asset's download URL:
 ```ts
 import { Comfy, comfy } from "@comfyorg/sdk";
 
-// `comfy.models` reads COMFY_API_KEY from the environment; the class client
-// takes its key explicitly, so hand it the same one.
-const client = new Comfy({ apiKey: process.env.COMFY_API_KEY });
+// Both surfaces read COMFY_API_KEY when nothing was passed, so one variable
+// in the environment configures this whole snippet.
+const client = new Comfy();
 
 // 1. Upload the local image (dedup-aware; a re-run re-uploads nothing) and
 //    resolve a short-lived, self-authorizing signed URL for it.
@@ -550,6 +618,94 @@ class client's setting and is untouched by this.
 partner model — use the class client instead: `await new Comfy({ apiKey
 }).run(workflow)`, as in the Quickstart below.
 
+### Realtime sessions — `comfy.realtime.connect()`
+
+Comfy Router serves its realtime models over a WebSocket, and publishes how
+to reach each one on its catalog entry: an optional `realtime` block with the
+`connect_url` path, `method`, `transport`, `wire_format` and accepted `auth`.
+`comfy.realtime.connect(model)` reads that block, opens `connect_url` on the
+same host `comfy.models` uses, authenticates the upgrade with a method the
+block lists, and resolves with the open socket. Comfy picks the serving leg;
+you never name one. No codec is bundled: `session.wireFormat` says whether
+the model speaks MessagePack binary frames (for example
+`xai/grok-voice`) or JSON text frames (`google/genie-4`), and
+`session.realtime` carries the whole block, including the informational
+`billingUnit` and `maxSessionSeconds`.
+
+In Node, install the optional `ws` peer dependency so a refused upgrade raises
+the typed Router error (`routerErrors.InsufficientCredits`,
+`routerErrors.ConcurrencyLimitExceeded`, ...) with its `refusalCode`; without
+it, Node's built-in `WebSocket` is used and a refusal raises
+`RealtimeUpgradeFailed`, because that transport does not expose the status.
+
+```ts
+import { comfy } from "@comfyorg/sdk";
+import { decode, encode } from "@msgpack/msgpack"; // your choice of codec
+
+comfy.config({ credentials: "comfyui-..." }); // or COMFY_API_KEY
+
+const voice = await comfy.realtime.connect("xai/grok-voice");
+// listen before any other `await`: frames sent on connect arrive right after
+voice.socket.binaryType = "arraybuffer";
+voice.socket.addEventListener("message", (event) => {
+  if (event.data instanceof ArrayBuffer) console.log(decode(event.data));
+});
+voice.socket.send(encode(message)); // the model's own message shape
+// ...
+voice.close();
+```
+
+A JSON session is the same call, with text frames instead. Only one
+session may be live at a time, and `close()` returns as soon as the close has
+started, so wait for the socket's `close` event before opening the next one:
+
+```ts
+// after voice.close(): wait for it to finish closing (3 is CLOSED)
+if (voice.socket.readyState !== 3) {
+  await new Promise((resolve) => voice.socket.addEventListener("close", resolve));
+}
+const genie = await comfy.realtime.connect("google/genie-4");
+genie.socket.addEventListener("message", (event) => {
+  if (typeof event.data === "string") console.log(JSON.parse(event.data));
+});
+genie.socket.send(JSON.stringify(message)); // the model's own message shape
+// ...
+genie.close();
+```
+
+A browser cannot put an API key on a WebSocket upgrade, so it authenticates
+with a signed-in user's ID token, which travels as a subprotocol entry:
+
+```ts
+const session = await comfy.realtime.connect("google/genie-4", { idToken });
+```
+
+Sessions are **billed per second**; when billing starts depends on the model
+(other than `google/genie-4`, models bill from the moment the upgrade
+succeeds). A `google/genie-4` session gets a short grace period, set by Router:
+if the first frame arrives within it, billing starts at that frame, and a
+session that ends within it without a frame is not billed. Once it passes with
+no frame, the session is billed from the upgrade, so a stalled session does not
+stay free — close it. Router allows **one live WebSocket session per
+workspace** — a second one is refused with `429` (`refusalCode`
+`router.realtime.session_already_live`) until the first is released, so close a
+session you are done with (or pass a `signal`). That release can trail the
+socket's `close` event briefly, so treat this `429` as retryable: wait (for its
+`retryAfter`, when set) and connect again. The upgrade itself is bounded by
+`timeoutMs` (default 30 seconds, `null` to disable), which rejects with
+`code: "request_timeout"` and never bounds an open session; on `ws`, a refusal
+whose status arrived in time but whose body did not still raises its typed
+Router error.
+
+`connect` only opens what the catalog says is a WebSocket upgrade (`GET`,
+`websocket` or `websocket_media_frames`). A model whose entry has no `realtime`
+block is refused with `code: "realtime_unsupported_model"`; one served another
+way — a `POST` `session_post` mint, or a `webrtc` session — is refused with
+`code: "realtime_unsupported_transport"`, and the error's `details.realtime`
+carries the block so you can reach the route yourself. Both happen before any
+socket opens. `readRealtimeBlock(entry)` reads the same block off any
+`comfy.models.list()` entry.
+
 ### Module formats
 
 The package is **ESM-only** — it publishes no CommonJS build, and its
@@ -575,6 +731,12 @@ export COMFY_BASE_URL="http://127.0.0.1:8189"               # self-hosted proxy
 
 It is read each time a client is constructed, must be an `http(s)` URL, and
 an unset or blank value (including whitespace-only) means Comfy Cloud.
+
+It also decides whether a missing credential is an error: see "Auth, per
+surface" above. Comfy Cloud is matched by normalized origin and path rather
+than by string, so `https://cloud.comfy.org:443` is still Comfy Cloud, while a
+deployment mounted under that host (`https://cloud.comfy.org/self-hosted`) is a
+different target and may go keyless.
 
 Upgrading from an earlier version: `new Comfy(url, opts)` becomes
 `new Comfy(opts)` with `COMFY_BASE_URL` set. A positional string now throws a
@@ -670,7 +832,23 @@ handle is actually used. Embed the handle directly in a workflow input with
 
 ```ts
 const asset = client.assets.fromFile("photo.png");
+wf.setInput("10", "image", asset); // "10" is a LoadImage node: see below
+```
+
+An asset handle resolves to a **filename** on the server, not to decoded
+media. Bind it only to an input that takes a filename: the file widget of a
+loader node (`LoadImage.image`, `LoadVideo.file`, `LoadAudio.audio`,
+`Load3D.model_file`, or a custom node's own filename widget), then link that
+loader's output into the node that needs the tensor. Binding a handle directly
+to an `IMAGE`, `VIDEO`, `AUDIO` or `MASK` socket, including grouped
+partner-node inputs such as `model.reference_images.image_1`, is accepted at
+submit but fails at execution because the node receives a string.
+
+```ts
+// "10" is a LoadImage node: its `image` widget takes a filename, so bind the handle there.
 wf.setInput("10", "image", asset);
+// "11" is the consumer: link LoadImage's decoded IMAGE output ([nodeId, outputIndex]) into it.
+wf.setInput("11", "image", ["10", 0]);
 ```
 
 On submit, the SDK walks the workflow graph, finds every embedded handle,
@@ -694,8 +872,9 @@ that fetches by URL, e.g. an image-to-image model behind Comfy Router — see
 [Image to image — upload an asset first](#image-to-image--upload-an-asset-first).
 
 A committed asset also exposes `jobId` — the ID of the job that produced it,
-`undefined` for an asset you uploaded yourself (which has no producing job)
-— and `expiresAt`, its retention deadline (`undefined` if it never expires).
+`undefined` for an asset no job produced, such as a fresh upload (an upload
+whose file path and bytes match an existing job output resolves to that output
+and carries its job) — and `expiresAt`, its retention deadline (`undefined` if it never expires).
 Delete one with `asset.delete()` on a handle you already hold (throws if the
 handle was never committed — there's nothing to delete yet), or
 `client.assets.delete(id)` to delete by UUID without fetching first. Deleting
@@ -730,6 +909,11 @@ permanently, or never even connects, `events()` falls back to polling
 `GET /jobs/{id}` to detect the terminal state, so consumers never hang
 waiting on a stream that isn't coming back. If you only care about the
 final result, `run()`/`job.wait()` (poll-only, no SSE) is simpler.
+
+A terminal `statusChange` other than `succeeded` carries an `error`: the status
+frame itself does not, so `events()` reads the job once and yields what
+`job.error` then holds (`event.error`, `null` for a canceled job). If that read
+fails the status arrives without an `error`.
 
 ## Cancellation and timeouts
 
@@ -808,6 +992,156 @@ key of their own. On a self-hosted proxy it's the content endpoint (normal auth
 still applies) and `expiresAt` is `null`. It works on every backend and never
 downloads the bytes first.
 
+## What a job carries
+
+A `Job` handle reads whatever state it currently holds — nothing re-fetches implicitly, so `await job.refresh()` (or `wait()`/`result()`, which poll for you) is what advances it:
+
+| Accessor              | Type                                          | What it is                                                                                                       |
+| --------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `job.id`              | `string`                                      | Server-assigned ID; enough on its own to rebuild the handle via `client.jobs.get(id)`                            |
+| `job.status`          | `string`                                      | `queued`, `running`, `canceling`, `succeeded`, `canceled`, `failed`, `expired`                                   |
+| `job.outputs`         | `Output[]`                                    | Every output across all nodes; empty until the job succeeds                                                      |
+| `job.error`           | `JobError \| null`                            | Failure detail when the job ended `failed`                                                                       |
+| `job.failureCategory` | `FailureCategory \| null`                     | Why a user-caused failure happened, or `null` when the error names none                                          |
+| `job.createdAt`       | `Date`                                        | When the server accepted the job                                                                                 |
+| `job.startedAt`       | `Date \| null`                                | When it started executing; `null` while still queued                                                             |
+| `job.completedAt`     | `Date \| null`                                | When it reached a terminal state; `null` before it did                                                           |
+| `job.expiresAt`       | `Date`                                        | Retention deadline — after this the job and its outputs are gone                                                 |
+| `job.progress`        | `Progress \| null`                            | Latest progress snapshot the handle holds (see the caveat below)                                                 |
+| `job.queuePosition`   | `number \| null`                              | Place in the queue as of the state the handle holds                                                              |
+| `job.metrics`         | `Record<string, number \| null> \| undefined` | Per-run measurements (`queue_ms`, `execution_ms`, …); `undefined` on a surface that reports none                 |
+| `job.urls`            | `JobUrls`                                     | The job's own `self` / `events` / `cancel` links, plus `logs` where the surface captures logs                    |
+| `job.metadata`        | `Record<string, string>`                      | Labels attached at submit (see [Labeling jobs](#labeling-jobs-and-finding-them-again)); `{}` when there are none |
+
+How long a run took is `completedAt` minus `startedAt`:
+
+```ts
+const job = await client.run(wf);
+if (job.startedAt && job.completedAt) {
+  const ms = job.completedAt.getTime() - job.startedAt.getTime();
+  console.log(`took ${String(ms)}ms`);
+}
+```
+
+Three things worth knowing. `job.progress` is the same camelCase `Progress` the `progress` events of `job.events()` carry (`value`, `nodesDone`, `nodesTotal`, `currentNode`, `currentNodeClass`, `step`, `steps`, `message`), so one type covers a snapshot read off the handle and one received live; `JobError` and `JobUrls` above are the generated wire models, exported from `@comfyorg/sdk/low`. Second, `job.progress` is whatever the last poll carried. The contract says a poll returns the latest snapshot — the same data the SSE stream pushes — but Comfy Cloud has been reported to send `null` there even for a running job, so read a `null` as "this state carries no snapshot", not as "not running", and take live progress from `job.events()` (see [Live progress](#live-progress)). Third, the object-valued accessors (`progress`, `metrics`, `urls`) hand back a snapshot copy, so editing what you get back does not rewrite the handle's own state — `job.error` is the exception, handing back the handle's own object by reference, so treat it as read-only.
+
+The two `Date` accessors and `job.urls` are non-nullable because the wire contract makes those fields required. Responses are not validated at runtime, so if a surface breaks that contract and omits one, reading it raises `ComfyError` with `code: "unexpected_response"` naming the field — better than an `Invalid Date` whose every comparison is false, or a `job.urls` that promises `self` as a `string` and hands back `undefined`. The nullable accessors take the other route: an absent or unusable value reads as `null` (or `undefined` for `metrics`), never as a half-built object.
+
+## Labeling jobs and finding them again
+
+Pass `metadata` to `submit()` to label a job with your own string keys and
+values, such as which of your customers it is for. Then list the jobs that
+carry a label:
+
+```ts
+const job = await client.submit(wf, { metadata: { customer: "acme" } });
+console.log(job.metadata); // { customer: "acme" }
+
+for await (const summary of client.listJobs({ metadata: { customer: "acme" } })) {
+  console.log(summary.id, summary.status, summary.metadata);
+}
+```
+
+`listJobs()` yields your jobs, newest first, and fetches the next page only
+when you iterate past the current one. Give it up to three labels;
+a job matches when it carries every one with exactly that value. The SDK
+also checks each job against the labels itself, so a server that ignores the
+filter still yields only matching jobs. On such a server one step of the loop
+can fetch several pages, or every page, before it yields a job or ends.
+`limit` sets the page size, not a total: stop iterating to stop fetching. Each item is a
+summary (`id`, `status`, `createTime`, `updateTime`, `deploymentId`,
+`metadata`) without outputs; read the full job with `client.jobs.get(id)`.
+A 429 on any page is retried the way `submit()` retries one, so the walk
+carries on from that page.
+
+Labels work on jobs sent to a deployment: point the client at the
+deployment's address (see [Targeting another deployment](#targeting-another-deployment)).
+Elsewhere:
+
+- **Comfy Cloud** does not support labels yet. A submit with labels raises a
+  `ComfyError` of code `metadata_not_supported`, and `listJobs()` raises one
+  of code `not_implemented` (HTTP 501).
+- **A self-hosted proxy** does not keep labels. It rejects a submit with
+  labels (a `ComfyError` of code `invalid_request`). `listJobs()` with a label
+  filter yields nothing there, and without one every job has `metadata` as an
+  empty object.
+
+Labels are fixed at submit. A job without labels has `metadata` as an empty
+object. The SDK sends the map as is and leaves the limits to the server, which
+rejects a bad map with a `ComfyError` of code `metadata_invalid` naming the
+key at fault. A bad filter on `listJobs()` raises a `ComfyError` of code
+`invalid_metadata_filter`, and a page cursor the server did not issue raises
+one of code `invalid_cursor`. A server that hands back a `next_cursor` the walk
+has already followed raises a `ComfyError` of code `unexpected_response`, since
+following it would fetch the same pages forever.
+
+## Projects (preview)
+
+Available to workspaces with Projects enabled. A project scopes jobs and
+uploaded assets on Comfy Cloud. Set a default for the client, or pass
+`projectId` per call; the per-call value wins, an empty per-call
+`projectId` counts as unset (the client default applies), and with neither
+the workspace's default project is used, exactly as before.
+
+```ts
+const client = new Comfy({ projectId: "p-..." }); // default for this client
+
+const job = await client.run(wf, { projectId: "p-other" }); // this run only
+const photo = client.assets.fromFile("photo.png", { projectId: "p-other" });
+
+const { projects, quota } = await client.projects.list();
+const project = await client.projects.create({ name: "Campaign", description: "Q1 assets" });
+await client.projects.setMember(project.id, "user-id", "editor");
+const { members } = await client.projects.listMembers(project.id);
+await client.projects.removeMember(project.id, "user-id");
+```
+
+The id travels as the `X-Comfy-Project-ID` header, sent to the client's own
+API origin on job submission and asset uploads only. With a project set, an
+upload's dedup check is `POST /assets/from-hash`, not `HEAD /assets/by-hash`,
+and only its `blob_not_found` answer leads to an upload; any other refusal,
+including a 404 with another code, is raised as is.
+When the header is sent, a redirect on that call is refused rather than
+followed, so the header never reaches another host; calls without a project
+follow redirects as before. Job reads, cancels, logs, downloads and the
+`client.projects` calls never carry it. It must be 1 to 128 visible ASCII
+characters, or the SDK throws a `TypeError` before sending anything. A
+`client.projects` call also rejects `.` or `..` as a project or user id, since
+they would change the request path; as a header value they are sent as is.
+
+A workflow's assets are placed in the project of the `submit()`/`run()` that
+uses them: its `projectId`, else the submitting client's default, else the
+workspace's default project (not the default of the client that made the
+handle). A job reads assets only from its own project, so a handle's own
+`projectId` must match the job's project, or the submit throws a `ComfyError`
+with code `asset_project_mismatch` before any request. Every handle in the
+workflow is checked before any is uploaded, so a mismatch anywhere sends
+nothing and leaves the other handles unbound. A
+handle belongs to one project: the one it was committed into, or first tried
+to upload into. Using it in a job in a different project throws a
+`ComfyError` with code `asset_project_mismatch` before any request, including
+after a concurrent commit into another project has succeeded, so use one
+handle per project. Plain reads of a committed handle (`commit()`,
+`asReference()`, `getDownloadUrl()`) never throw it. Concurrent commits of one
+handle into the same project share one upload, and each caller's `signal`
+cancels only its own wait (the upload stops once every caller has aborted).
+Job reads, cancels and logs find the job in the project it was created in.
+`create()` sends only `name` and `description`; an empty name or member
+role throws a `ComfyError` (code `project_name_invalid` or `role_invalid`)
+before any request. `Project` and
+`ProjectMember` keep any field the server adds, and roles are plain strings
+(`viewer`, `editor`, `project_admin`).
+
+On a workspace without Projects, `client.projects` raises `Forbidden` with
+code `projects_not_available`, carrying the server's message (or "Projects
+is not enabled for this workspace" when it sends none); the Python and Go
+SDKs instead always start that message with "Projects is not enabled for
+this workspace", so branch on `code`, not the message. `permission_denied`
+and `project_frozen` raise `Forbidden`, a missing project `NotFound`, and the
+other project codes
+(`project_name_taken`, `project_limit_reached`, `not_workspace_member`,
+`project_id_invalid`) a `ComfyError` carrying that `code`.
+
 ## The workflow behind a job
 
 A job handle rehydrated by ID alone — `await client.jobs.get(jobId)` — has
@@ -883,8 +1217,22 @@ are only exposed by direct `ComfyLow` calls.
 - `InsufficientCredits`
 - `QueueFull` (carries `retryAfter: number | null`; `submit()` retries 429
   responses with `Retry-After` for a bounded budget, including deployment warm-up)
+- `RateLimited` — the server refused the request with `rate_limited`;
+  `retryAfter` is the pace to resume at, `null` when the server named none. The
+  v2 contract documents the code as the caller being past a request rate limit.
+  In practice that is one possible cause, not the only one: a job submit can
+  also be answered with it when the server is temporarily unable to admit the
+  submission for a reason that has no code of its own (`queue_full`,
+  `deployment_not_ready` and `deployment_unavailable` do). Nothing structured
+  tells the two apart, and `message` is not guaranteed to either, so do not
+  branch on it; back off, for `retryAfter` when it is set. Distinct from
+  `QueueFull` (queue depth), and not the same class as
+  `routerErrors.RateLimited`, which the queued `comfy.models.submit` /
+  `subscribe` surface raises for the Router contract (`comfy.models.run` reports
+  that bucket as a `ComfyError` with `code: "rate_limited"` instead)
 - `JobFailed` — a job reached a non-`succeeded` terminal state (carries the
-  node-level `error` detail when the platform provided one)
+  node-level `error` detail when the platform provided one, and its
+  `failureCategory`)
 
 All extend a shared `ComfyError` (`code`, `httpStatus`, `details`, `requestId`, `retryAfter`, `idempotencyKey`). `retryAfter` is the pace the server named for re-sending this exact request, and is `null` whenever the response carried no `Retry-After`. `idempotencyKey` is the key the failed call went out under: every `ComfyError` that `comfy.models.run` raises once a request has gone out carries one — including a key it minted for you — and it is `null` only on a failure raised before any request was sent, or from a surface that stamps no key. Together they are the two things a manual re-ask needs, and the pair `comfy.models.run` uses for the collect loop above.
 
@@ -899,7 +1247,8 @@ try {
   await client.run(wf);
 } catch (err) {
   if (err instanceof JobFailed) {
-    console.error(err.error); // { code, message, node_id, class_type, traceback } | null
+    console.error(err.error); // { code, message, category, node_id, class_type, traceback, node_errors } | null
+    console.error(err.failureCategory); // "out_of_gpu_memory", "workflow_logic", ... | null
   } else if (err instanceof MissingAsset) {
     console.error("asset reference was not usable:", err.details);
   } else {
@@ -920,10 +1269,15 @@ per bucket, all descending from `RouterError`. The Python SDK spells every one
 of these names identically, so a snippet transfers between the two languages
 unchanged.
 
-They live in their own namespace because three of the names —
-`Unauthorized`, `Forbidden`, `InsufficientCredits` — are already taken above by
+They live in their own namespace because four of the names —
+`Unauthorized`, `Forbidden`, `InsufficientCredits`, `RateLimited` — are already taken above by
 the workflow-API exceptions, which are unrelated classes descending from
-`ComfyError`:
+`ComfyError`. That is the one place a snippet does not transfer: the Python SDK
+shares one class per name, so there `except RateLimited` also catches a Router
+refusal, while here `instanceof RateLimited` does not. For a Router rate limit,
+catch `routerErrors.RateLimited` on the queued `comfy.models.submit` /
+`subscribe` surface; `comfy.models.run` reports it as a `ComfyError` with
+`code === "rate_limited"`, which neither class matches:
 
 ```ts
 import { routerErrors } from "@comfyorg/sdk";
@@ -967,8 +1321,9 @@ with backoff, replayed under the call's own `Idempotency-Key`. Everything
 below `500` is left alone, `NotEnabled` included.
 
 Every one of them carries `errorType`, `requestId` (the server-minted id off
-`X-Comfy-Request-Id` — the value to quote in a support request) and
-`httpStatus`.
+`X-Comfy-Request-Id` — the value to quote in a support request),
+`httpStatus` and `idempotencyKey` (the key a failed `comfy.models.submit` went
+out under; `null` from the handle's methods, which address the request by id).
 
 An `error_type` this release has never heard of — a newer server — surfaces as
 a plain `RouterError` carrying the raw value in `errorType`, never as an

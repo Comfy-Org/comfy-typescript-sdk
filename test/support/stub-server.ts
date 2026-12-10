@@ -51,8 +51,50 @@ export interface ServerState {
   omitQueueFullRetryAfter: boolean;
   /** When true, an SSE 429 omits its `Retry-After` header. */
   omitEventsRetryAfter: boolean;
-  /** POST /jobs returns this error envelope instead of 201. */
-  jobError: { status: number; code: string } | null;
+  /** POST /jobs returns this error envelope instead of 201; `message`
+   * defaults to `job error <code>`. */
+  jobError: { status: number; code: string; message?: string } | null;
+  /** POST /jobs returns this bare `{message}` body — echo's HTTPError
+   * shape, no envelope — instead of 201. */
+  jobBareError: { status: number; message: string } | null;
+  /** POST /jobs returns this error envelope only when the body carries
+   * `metadata`, as the server's own metadata check does. */
+  metadataError: { status: number; code: string; message: string } | null;
+  /** `metadata` on the job `GET /jobs/{id}` serves; omitted when `null`.
+   * Not typed as labels, so a test can serve what a non-conforming server
+   * sends (a self-hosted proxy's plain string). */
+  jobMetadata: unknown;
+  /**
+   * `GET /jobs` pages, keyed by the `cursor` query param that fetches each
+   * (`""` for the first page, sent with no cursor). An unknown cursor 400s.
+   */
+  jobListPages: Record<string, { jobs: unknown[]; next_cursor?: string }>;
+  /** Every `GET /jobs` query string, in order, so a test can assert on the
+   * filters and cursors sent. */
+  jobListQueries: URLSearchParams[];
+  /** When true, `GET /jobs` never responds — for the abort test. */
+  hangJobList: boolean;
+  /** `GET /jobs` returns this error envelope instead of a page, with
+   * `retryAfter` as its `Retry-After` header when set. */
+  jobListError: { status: number; code: string; message: string; retryAfter?: string } | null;
+  /** `GET /jobs` with this `cursor` (`""` for the first page) answers 429
+   * `rate_limited`, with `retryAfter` as its `Retry-After`, `times` times
+   * before serving the page. */
+  jobListThrottle: { cursor: string; times: number; retryAfter: string } | null;
+  /**
+   * The `error` of a failed job. When set, `POST /jobs` and the cancel
+   * response answer with a job already `failed` carrying it, and `GET
+   * /jobs/{id}` carries it once the job reports `failed`. A running job and a
+   * succeeded one carry none, as on the real server.
+   */
+  jobFailure: Record<string, unknown> | null;
+  /** `GET /jobs/{id}` returns this error envelope instead of the job, with
+   * `retryAfter` as its `Retry-After` header when set. */
+  jobGetError: { status: number; code: string; message: string; retryAfter?: string } | null;
+  /** `GET /jobs/{id}` answers 500 `internal_error` from this poll number on
+   * (counted from 1), so a test can fail the read a stream makes after its
+   * terminal frame. */
+  jobPollFailsFrom: number | null;
   /** Number of GET /jobs/{id} polls before the job reports terminal. */
   pollsToSucceed: number;
   /** Terminal status the job reaches. */
@@ -115,6 +157,20 @@ export interface ServerState {
   /** When true, `GET /jobs/{id}/logs` 404s with `job_not_found` — the job
    * itself is unknown, not yours, or past retention. */
   jobLogsGone: boolean;
+  /**
+   * Shallow-merged over the `GET /jobs/{id}` body, so a test can serve the
+   * fields the default fixture pins to their empty shape — `started_at`,
+   * `completed_at`, `progress`, `queue_position`, `metrics` — as a running or
+   * finished job would carry them. Poll only: `POST /jobs` and the cancel
+   * response are left alone, so a test can prove a handle adopted these on
+   * `refresh()` rather than having held them all along.
+   */
+  jobFieldOverrides: Record<string, unknown> | null;
+  /** When set, `GET /jobs/{id}/events` sends one `running` status frame,
+   * then the terminal `event: error` frame carrying an envelope with this
+   * code, then closes — the server cutting a stream it can no longer serve
+   * (`credential_expired`, `forbidden`, `job_not_found`). */
+  sseErrorFrameCode: string | null;
   /** How many times `GET /jobs/{id}/logs` was hit. */
   jobLogsCount: number;
   /** The exact request path of the last `GET .../jobs/{id}/logs`, so a test
@@ -152,6 +208,18 @@ export interface ServerState {
   /** The raw `User-Agent` header value of the most recent request, or
    * `null` if that request carried none. */
   lastUserAgentHeader: string | null;
+  /** `X-Comfy-Project-ID` of the most recent request, or `null` if absent. */
+  lastProjectIdHeader: string | null;
+  /** `X-Comfy-Project-ID` (or `null`) of every request, in arrival order. */
+  projectIdHeaders: { method: string; path: string; value: string | null }[];
+  /** When set, every `/projects` route answers with this error envelope. */
+  projectsError: { status: number; code: string; message: string } | null;
+  /** Method, raw path and parsed JSON body of the most recent `/projects` request. */
+  lastProjectsRequest: { method: string; path: string; body: unknown } | null;
+  /** When set, `POST /assets/from-hash` answers with this error envelope. */
+  fromHashError: { status: number; code: string; message: string } | null;
+  /** When set, `POST /jobs` answers 307 to this URL. */
+  jobsRedirectTo: string | null;
 }
 
 function defaultState(): ServerState {
@@ -168,6 +236,17 @@ function defaultState(): ServerState {
     omitQueueFullRetryAfter: false,
     omitEventsRetryAfter: false,
     jobError: null,
+    jobBareError: null,
+    metadataError: null,
+    jobMetadata: null,
+    jobListPages: { "": { jobs: [] } },
+    jobListQueries: [],
+    hangJobList: false,
+    jobListError: null,
+    jobListThrottle: null,
+    jobFailure: null,
+    jobGetError: null,
+    jobPollFailsFrom: null,
     pollsToSucceed: 1,
     terminalStatus: "succeeded",
     sseMode: "normal",
@@ -183,6 +262,8 @@ function defaultState(): ServerState {
     jobLogs: null,
     jobUrlsIncludeLogs: true,
     jobLogsGone: false,
+    jobFieldOverrides: null,
+    sseErrorFrameCode: null,
     jobLogsCount: 0,
     jobLogsLastPath: null,
     deletedAssets: new Set(),
@@ -201,6 +282,12 @@ function defaultState(): ServerState {
     idempotency: new Map(),
     lastAuthorizationHeader: null,
     lastUserAgentHeader: null,
+    lastProjectIdHeader: null,
+    projectIdHeaders: [],
+    projectsError: null,
+    lastProjectsRequest: null,
+    fromHashError: null,
+    jobsRedirectTo: null,
   };
 }
 
@@ -224,9 +311,12 @@ function jobJson(
   outputs: unknown[] = [],
   urlsOrigin: string | null = null,
   includeLogsUrl = true,
+  metadata: unknown = null,
 ) {
   const prefix = urlsOrigin ?? "";
   return {
+    // Omitted, not null, when the job has none — as the server sends it.
+    ...(metadata ? { metadata } : {}),
     id,
     status,
     created_at: "2026-07-10T18:20:00Z",
@@ -329,10 +419,21 @@ export class StubServer {
     const state = this.state;
     state.lastAuthorizationHeader = (req.headers.authorization as string | undefined) ?? null;
     state.lastUserAgentHeader = (req.headers["user-agent"] as string | undefined) ?? null;
+    state.lastProjectIdHeader = (req.headers["x-comfy-project-id"] as string | undefined) ?? null;
+    state.projectIdHeaders.push({
+      method: req.method ?? "",
+      path,
+      value: state.lastProjectIdHeader,
+    });
 
     if (!this.authOk(req)) {
       await readBody(req);
       sendError(res, 401, "unauthorized", "no key");
+      return;
+    }
+
+    if (path === "/api/v2/projects" || path.startsWith("/api/v2/projects/")) {
+      await this.serveProjects(req, res, path);
       return;
     }
 
@@ -392,6 +493,10 @@ export class StubServer {
         this.serveJob(m[1], res);
         return;
       }
+      if (path === "/api/v2/jobs") {
+        this.serveJobList(url.searchParams, res);
+        return;
+      }
       sendError(res, 404, "not_found");
       return;
     }
@@ -411,7 +516,13 @@ export class StubServer {
       }
       const m = /^\/api\/v2\/jobs\/([^/]+)\/cancel$/.exec(path);
       if (m) {
-        sendJson(res, 200, jobJson(m[1], "canceling", [], state.jobUrlsOrigin));
+        sendJson(
+          res,
+          200,
+          state.jobFailure === null
+            ? jobJson(m[1], "canceling", [], state.jobUrlsOrigin)
+            : { ...jobJson(m[1], "failed", [], state.jobUrlsOrigin), error: state.jobFailure },
+        );
         return;
       }
       await readBody(req);
@@ -483,16 +594,59 @@ export class StubServer {
     const state = this.state;
     if (state.hangJobPoll) return; // never respond; the caller must abort client-side
     state.jobPollCount += 1;
+    if (state.jobGetError !== null) {
+      const { status, code, message, retryAfter } = state.jobGetError;
+      const headers = retryAfter === undefined ? {} : { "Retry-After": retryAfter };
+      sendJson(res, status, { error: { code, message } }, headers);
+      return;
+    }
+    if (state.jobPollFailsFrom !== null && state.jobPollCount >= state.jobPollFailsFrom) {
+      sendError(res, 500, "internal_error", "poll failed");
+      return;
+    }
     const terminal = state.jobPollCount >= state.pollsToSucceed;
     const status = terminal ? state.terminalStatus : "running";
     // Stamp the polled job's own id as job_id, matching a real server: an
     // output belongs to the job that produced it.
     const outputs = status === "succeeded" ? [{ ...OUTPUT, job_id: jobId }] : [];
-    sendJson(
-      res,
-      200,
-      jobJson(jobId, status, outputs, state.jobUrlsOrigin, state.jobUrlsIncludeLogs),
-    );
+    sendJson(res, 200, {
+      ...jobJson(
+        jobId,
+        status,
+        outputs,
+        state.jobUrlsOrigin,
+        state.jobUrlsIncludeLogs,
+        state.jobMetadata,
+      ),
+      ...(status === "failed" && state.jobFailure !== null ? { error: state.jobFailure } : {}),
+      ...state.jobFieldOverrides,
+    });
+  }
+
+  private serveJobList(query: URLSearchParams, res: ServerResponse): void {
+    const state = this.state;
+    state.jobListQueries.push(query);
+    if (state.hangJobList) return; // never respond; the caller must abort client-side
+    if (state.jobListError !== null) {
+      const { status, code, message, retryAfter } = state.jobListError;
+      const headers = retryAfter === undefined ? {} : { "Retry-After": retryAfter };
+      sendJson(res, status, { error: { code, message } }, headers);
+      return;
+    }
+    const cursor = query.get("cursor") ?? "";
+    const throttle = state.jobListThrottle;
+    if (throttle !== null && throttle.cursor === cursor && throttle.times > 0) {
+      throttle.times -= 1;
+      const error = { code: "rate_limited", message: "slow down" };
+      sendJson(res, 429, { error }, { "Retry-After": throttle.retryAfter });
+      return;
+    }
+    const page = state.jobListPages[cursor];
+    if (page === undefined) {
+      sendError(res, 400, "invalid_cursor", "unknown cursor");
+      return;
+    }
+    sendJson(res, 200, page);
   }
 
   private serveJobLogs(path: string, res: ServerResponse): void {
@@ -542,6 +696,12 @@ export class StubServer {
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
+    if (state.sseErrorFrameCode !== null) {
+      frame("status", { status: "running" });
+      frame("error", { error: { code: state.sseErrorFrameCode, message: "Stream ended" } });
+      res.end();
+      return;
+    }
     if (state.sseMode === "reconnect" && state.eventsConnectCount === 1) {
       frame("progress", { value: state.firstReconnectProgress, nodes_done: 4, nodes_total: 10 });
       res.end();
@@ -582,10 +742,66 @@ export class StubServer {
     sendJson(res, 201, assetJson("asset_uploaded_01", state.serverHash, true, body.length));
   }
 
+  private async serveProjects(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+  ): Promise<void> {
+    const state = this.state;
+    const raw = (await readBody(req)).toString("utf-8");
+    const body: unknown = raw ? JSON.parse(raw) : null;
+    // `path` is still percent-encoded, so a test can assert on the escaping.
+    state.lastProjectsRequest = { method: req.method ?? "", path, body };
+    if (state.projectsError) {
+      const { status, code, message } = state.projectsError;
+      sendError(res, status, code, message);
+      return;
+    }
+    const segments = path.split("/").slice(4).map(decodeURIComponent);
+    const [projectId, sub, userId] = segments;
+    if (segments.length === 0 && req.method === "GET") {
+      sendJson(res, 200, {
+        projects: [{ id: "p-1", name: "Alpha", description: null, extra_field: 1 }],
+        quota: { max_active: 5, active: 1, can_create: true },
+        projects_in_use: 1,
+      });
+      return;
+    }
+    if (segments.length === 0 && req.method === "POST") {
+      sendJson(res, 201, { id: "p-new", ...(body as object), created_at: "2026-12-01T00:00:00Z" });
+      return;
+    }
+    if (segments.length === 1 && req.method === "GET") {
+      sendJson(res, 200, { id: projectId, name: "Alpha" });
+      return;
+    }
+    if (segments.length === 2 && sub === "members" && req.method === "GET") {
+      sendJson(res, 200, {
+        members: [{ user_id: "u-1", role: "project_admin", email: "a@example.invalid" }],
+      });
+      return;
+    }
+    if (segments.length === 3 && sub === "members" && req.method === "PUT") {
+      sendJson(res, 200, { user_id: userId, role: (body as { role?: string }).role });
+      return;
+    }
+    if (segments.length === 3 && sub === "members" && req.method === "DELETE") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    sendError(res, 404, "not_found");
+  }
+
   private async postFromHash(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const state = this.state;
     state.fromHashCount += 1;
     const body = JSON.parse((await readBody(req)).toString("utf-8") || "{}") as { hash?: string };
+    if (state.fromHashError) {
+      const { status, code, message } = state.fromHashError;
+      sendError(res, status, code, message);
+      return;
+    }
     if (body.hash && state.knownHashes.has(body.hash)) {
       sendJson(res, 201, assetJson("asset_dedup_01", body.hash, false, 33));
     } else {
@@ -597,6 +813,11 @@ export class StubServer {
     const state = this.state;
     state.submitCount += 1;
     const raw = (await readBody(req)).toString("utf-8");
+    if (state.jobsRedirectTo !== null) {
+      res.writeHead(307, { Location: state.jobsRedirectTo });
+      res.end();
+      return;
+    }
     const body: Record<string, unknown> = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
     state.lastWorkflow = (body.workflow as Record<string, unknown> | undefined) ?? null;
     state.lastPostJobsBody = body;
@@ -618,19 +839,38 @@ export class StubServer {
       return;
     }
 
+    if (state.metadataError !== null && body.metadata !== undefined) {
+      const { status, code, message } = state.metadataError;
+      sendError(res, status, code, message);
+      return;
+    }
+
+    if (state.jobBareError !== null) {
+      sendJson(res, state.jobBareError.status, { message: state.jobBareError.message });
+      return;
+    }
+
     if (state.jobError !== null) {
       sendError(
         res,
         state.jobError.status,
         state.jobError.code,
-        `job error ${state.jobError.code}`,
+        state.jobError.message ?? `job error ${state.jobError.code}`,
       );
       return;
     }
 
     const jobId = `job_${String(state.submitCount).padStart(2, "0")}`;
     if (typeof key === "string") state.idempotency.set(key, jobId);
-    sendJson(res, 201, jobJson(jobId, "queued", [], state.jobUrlsOrigin));
+    const job = jobJson(
+      jobId,
+      state.jobFailure === null ? "queued" : "failed",
+      [],
+      state.jobUrlsOrigin,
+      true,
+      body.metadata,
+    );
+    sendJson(res, 201, state.jobFailure === null ? job : { ...job, error: state.jobFailure });
   }
 }
 

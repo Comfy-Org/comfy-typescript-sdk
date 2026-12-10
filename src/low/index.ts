@@ -27,6 +27,12 @@ export {
   type ComfyLowOptions,
   type RequestOptions,
   type AssetContentUrl,
+  type CreateProjectBody,
+  type Project,
+  type ProjectList,
+  type ProjectMember,
+  type ProjectMemberList,
+  type JobListPage,
   type JobWorkflowFormat,
   type JobWorkflowResult,
 } from "./transport.js";

@@ -34,12 +34,19 @@
  * one-way vendored copy, and the SDK is the side that follows.
  */
 
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
 import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
 
 import {
   readRouterOperations,
   readRouterRouteContract,
+  readSuccessHeaderNames,
   routerOperations,
+  runSuccessHeaderNames,
+  successHeaderNames,
   templatePlaceholders,
 } from "../../scripts/router-route-contract.mjs";
 import { withRouterStub } from "../../test/support/router-stub-server.js";
@@ -47,6 +54,10 @@ import { comfy } from "./comfy.js";
 import { COMFY_ROUTER_BASE_URL, config } from "./credentials.js";
 import {
   CATALOG_ROUTE_TEMPLATE,
+  CREDITS_USED_HEADER,
+  DROPPED_PARAMS_HEADER,
+  FALLBACK_PROVIDER_HEADER,
+  IDEMPOTENT_REPLAYED_HEADER,
   models,
   RUN_ROUTE_TEMPLATE,
   SCHEMA_ROUTE_TEMPLATE,
@@ -58,6 +69,11 @@ import {
   MODEL_REQUESTS_ROUTE_TEMPLATE,
 } from "./modelRequests.js";
 import { isCollectable } from "./retry.js";
+import {
+  REFUSAL_SUBJECT_HEADER,
+  REFUSAL_SUBJECTS,
+  SPEND_BUDGET_DETAIL_FIELDS,
+} from "./routerErrors.js";
 
 describe("router route contract (spec/router-openapi.yaml)", () => {
   it("spells RUN_ROUTE_TEMPLATE the path the contract declares for runRouterModel", async () => {
@@ -67,6 +83,91 @@ describe("router route contract (spec/router-openapi.yaml)", () => {
       "the vendored Router contract moved the runRouterModel path — update RUN_ROUTE_TEMPLATE " +
         "in src/sdk/models.ts to match it (comfy.models.run 404s until you do)",
     ).toBe(RUN_ROUTE_TEMPLATE);
+  });
+
+  it("spells IDEMPOTENT_REPLAYED_HEADER the replay marker the contract declares", async () => {
+    // The same pinning the route templates get, for the one header whose
+    // drift is SILENT in both directions. `parseReplayed` reads this header by
+    // its PRESENCE, so a constant wrong by one character reports
+    // `replayed: false` on every replay forever — indistinguishable from the
+    // fresh run the field is there to tell a replay apart from — and a
+    // contract that made the header `required: true` would mean its arrival no
+    // longer marks anything, which is the other half of the same assumption.
+    const { runSuccessHeaders } = await readRouterRouteContract();
+    const declared = runSuccessHeaders[IDEMPOTENT_REPLAYED_HEADER];
+    expect(
+      declared,
+      `the vendored Router contract's runRouterModel 200 no longer declares a ` +
+        `\`${IDEMPOTENT_REPLAYED_HEADER}\` header — update IDEMPOTENT_REPLAYED_HEADER in ` +
+        "src/sdk/models.ts to whatever it declares instead (every run reports replayed: false " +
+        "until you do, which reads as a fresh charge on a call that was not charged)",
+    ).toBeDefined();
+    expect(
+      declared?.component,
+      `${IDEMPOTENT_REPLAYED_HEADER} now resolves to a different header component`,
+    ).toBe("RouterIdempotentReplayedHeader");
+    expect(
+      declared?.required,
+      "the contract now declares the replay marker `required` — it would then be sent on a " +
+        "fresh run too, and parseReplayed in src/sdk/models.ts must stop reading it as a " +
+        "presence flag and read its VALUE instead",
+    ).toBe(false);
+  });
+
+  /**
+   * The pin for `CREDITS_USED_HEADER`, which until the sync that landed
+   * `RouterCreditsUsedHeader` was the one header constant in
+   * `src/sdk/models.ts` pinned to NOTHING.
+   *
+   * It matters more than the other two because its drift is SILENT. A route
+   * that moves 404s loudly; a credits header name wrong by one segment reports
+   * `creditsUsed: null` on every run forever, which is exactly the value the
+   * field is documented to carry when Router reported no cost. Nothing else in
+   * the repo could catch it: the stub hard-codes the same literal the SDK
+   * expects, so SDK and fixture agree with each other while both disagree with
+   * Router.
+   *
+   * This replaces the rot guard that stood here while the contract declared no
+   * credits header — it watched for the arrival, and the arrival happened. The
+   * name it brought MATCHES the constant, so the SDK was reading the right
+   * header all along; this is what keeps that true through the next sync.
+   */
+  it("spells CREDITS_USED_HEADER the credits header the contract declares on runRouterModel's 200", async () => {
+    const { runSuccessHeaderNames } = await readRouterRouteContract();
+    // Sanity: the read works at all. A selector that silently returned nothing
+    // would satisfy an "is it declared" check vacuously, which is the "empty
+    // set reads as agreement" failure this file exists to refuse.
+    expect(runSuccessHeaderNames).toContain(FALLBACK_PROVIDER_HEADER.toLowerCase());
+    expect(runSuccessHeaderNames).toContain(DROPPED_PARAMS_HEADER.toLowerCase());
+
+    const credits = runSuccessHeaderNames.filter((name) => name.includes("credits"));
+    expect(
+      credits,
+      "the vendored Router contract changed which credits headers runRouterModel's 200 " +
+        "declares. Exactly one is expected, and CREDITS_USED_HEADER in src/sdk/models.ts is " +
+        "the SDK's copy of its name. If the header was REMOVED, comfy.models.run now reports " +
+        "creditsUsed: null on every call and this pin is how you found out — do not delete it " +
+        "to go green.",
+    ).toEqual([CREDITS_USED_HEADER.toLowerCase()]);
+  });
+
+  /**
+   * The queued twin of the pin above: `RequestHandle.collect` lifts
+   * `creditsUsed` off `getRouterModelRequestResult`'s `200` with the same
+   * `CREDITS_USED_HEADER`, so the contract's declared name has to stay it.
+   */
+  it("spells CREDITS_USED_HEADER the credits header the contract declares on the queued result read", async () => {
+    const declared = await readSuccessHeaderNames("getRouterModelRequestResult");
+    // Sanity: the read works at all, so an empty read cannot pass as "agreement".
+    expect(declared).toContain("x-comfy-request-id");
+    expect(
+      declared.filter((name) => name.includes("credits")),
+      "the vendored Router contract changed which credits headers getRouterModelRequestResult's " +
+        "200 declares. Exactly one is expected, and CREDITS_USED_HEADER in src/sdk/models.ts is " +
+        "the SDK's copy of its name, which RequestHandle.collect in src/sdk/modelRequests.ts " +
+        "reads. If the header was REMOVED, a queued result reports creditsUsed: null on every " +
+        "call and this pin is how you found out — do not delete it to go green.",
+    ).toEqual([CREDITS_USED_HEADER.toLowerCase()]);
   });
 
   it("spells COMFY_ROUTER_BASE_URL the host the contract declares", async () => {
@@ -94,27 +195,40 @@ describe("router route contract (spec/router-openapi.yaml)", () => {
     expect(templatePlaceholders(RUN_ROUTE_TEMPLATE)).toEqual(parameterNames);
   });
 
-  it("collects on exactly the statuses the contract paces with a Retry-After", async () => {
+  it("collects on exactly the statuses the contract paces with a Retry-After, bar one it declares", async () => {
     // `isCollectable` accepts a same-key resend on a 409 and a 504 and on
-    // nothing else. That is not a choice this SDK gets to make: Router sends
-    // `Retry-After` only where it still holds a generation the key can
-    // collect, so the predicate's status set has to BE the contract's. A sync
-    // that moved the header — onto a 429, or off the 409 — would otherwise
-    // leave the SDK resending an answer nothing blesses.
+    // nothing else. For those two that is not a choice this SDK gets to make:
+    // Router sends the collect `Retry-After` only where it still holds a
+    // generation the key can collect, so the predicate's status set has to BE
+    // the contract's. A sync that moved the header — onto a 429, or off the
+    // 409 — would otherwise leave the SDK resending an answer nothing blesses.
+    //
+    // The contract ALSO declares that header on a `502` naming `provider_error`
+    // (a poll leg that ended without a verdict, the key parked with its
+    // handle). This SDK does not collect on it: that `502` is retried under the
+    // same key on the ordinary backoff, ignoring the pace, and collecting would
+    // only change the pace and the budget. Taking it is its own change. The day
+    // `isCollectable` takes the `502`, move it from `DECLARED_NOT_COLLECTED` to
+    // `COLLECTED` and give it its bucket below.
+    const COLLECTED = [409, 504];
+    const DECLARED_NOT_COLLECTED = [502];
     const { retryAfterStatuses } = await readRouterRouteContract();
     expect(
       retryAfterStatuses,
       "the vendored Router contract moved `Retry-After` on runRouterModel — update " +
         "isCollectable in src/sdk/retry.ts to match it",
-    ).toEqual([409, 504]);
+    ).toEqual([...COLLECTED, ...DECLARED_NOT_COLLECTED].sort((a, b) => a - b));
 
     // And the bucket gates, which are what separate the collectable member of
     // each shared status from the refusal beside it.
-    for (const status of retryAfterStatuses) {
+    for (const status of COLLECTED) {
       const bucket = status === 409 ? "concurrency_limit_exceeded" : "deadline_exceeded";
       expect(isCollectable(status, bucket, 2), String(status)).toBe(true);
       expect(isCollectable(status, null, 2), String(status)).toBe(false);
       expect(isCollectable(status, bucket, null), String(status)).toBe(false);
+    }
+    for (const status of DECLARED_NOT_COLLECTED) {
+      expect(isCollectable(status, "provider_error", 2), String(status)).toBe(false);
     }
   });
 
@@ -187,6 +301,14 @@ const ROUTE_COVERAGE: Record<string, { method: keyof typeof models | null; why: 
       "it is not needed to invoke a model, since `list()` already yields the identity fields " +
       "`run()` and `schema()` take. Exposing it is additive and unblocked; it is left out here " +
       "only because nothing has asked for it yet.",
+  },
+  estimateRouterModelCost: {
+    method: null,
+    why:
+      "the pre-run price quote (`POST .../estimate`), which no `comfy.models` method reaches " +
+      "yet. It runs nothing and charges nothing, so `run()` does not depend on it, and the " +
+      "contract has it answering `403 not_enabled` while it rolls out. Exposing it is additive " +
+      "and belongs in its own change, with its Python twin.",
   },
   submitRouterModelRequest: {
     method: "submit",
@@ -321,6 +443,24 @@ describe("the operation extractor the coverage check reads through", () => {
       "declares no operationId",
     );
   });
+
+  it("refuses an operation that declares no `200`, rather than reading it as no headers", () => {
+    // A sync that moved success to `201` or to `2XX` would otherwise read as
+    // "declares no credits header" — an absent response passing as agreement.
+    const moved = { operationId: "runRouterModel", responses: { "201": { headers: {} } } };
+    const doc = { paths: { "/v2/models/{model_id}": { post: moved } } };
+    expect(() => successHeaderNames(doc, "runRouterModel")).toThrow(
+      "`runRouterModel` declares no `200` response",
+    );
+    expect(() => runSuccessHeaderNames(doc, doc.paths["/v2/models/{model_id}"])).toThrow(
+      "declares no `200` response",
+    );
+    // A declared `200` with no headers is still a truthful empty read.
+    const bare = {
+      paths: { "/v2/models/{model_id}": { post: { ...moved, responses: { "200": {} } } } },
+    };
+    expect(successHeaderNames(bare, "runRouterModel")).toEqual([]);
+  });
 });
 
 /**
@@ -400,5 +540,146 @@ describe("queued model-request routes (spec/router-openapi.yaml)", () => {
     ]) {
       expect(templatePlaceholders(template)).toEqual([...parameterNames, "request_id"]);
     }
+  });
+});
+
+/**
+ * `RouterError.refusalSubject`'s two wire names — the `X-Comfy-Refusal-Subject`
+ * header and the body's `refusal_subject` — and the `REFUSAL_SUBJECTS` list,
+ * pinned to `spec/router-openapi.yaml`.
+ *
+ * The contract spells the closed vocabulary out only in prose — both the
+ * header's and the body field's descriptions list it as backticked values after
+ * "closed vocabulary:" — and declares no `enum`, so that list is what this
+ * compares against. Both descriptions are read, so the two halves of the
+ * contract cannot drift apart without one of them reddening here.
+ */
+describe("refusal subject wire names (spec/router-openapi.yaml)", () => {
+  // Parsed as `unknown` and narrowed on every read rather than asserted to a
+  // shape: `src/**` forbids unsafe type assertions, and a spec that moved a
+  // node should redden the assertion that reads it, not reach it as a lie.
+  const doc: unknown = parse(
+    readFileSync(fileURLToPath(new URL("../../spec/router-openapi.yaml", import.meta.url)), "utf8"),
+  );
+
+  /** The value at `keys` under `value`, or `undefined` where a step is not a mapping. */
+  function at(value: unknown, ...keys: string[]): unknown {
+    let current = value;
+    for (const key of keys) {
+      if (typeof current !== "object" || current === null || Array.isArray(current)) {
+        return undefined;
+      }
+      current = Object.hasOwn(current, key) ? Reflect.get(current, key) : undefined;
+    }
+    return current;
+  }
+
+  /** The entries of `value` when it is a mapping, else none. */
+  function entries(value: unknown): [string, unknown][] {
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+      ? Object.entries(value)
+      : [];
+  }
+
+  function text(value: unknown): string | undefined {
+    return typeof value === "string" ? value : undefined;
+  }
+
+  const refusalSubjectProperty = (): unknown =>
+    at(doc, "components", "schemas", "RouterErrorResponse", "properties", "refusal_subject");
+
+  function vocabulary(description: string | undefined): string[] {
+    const listed = /closed vocabulary:([^.]*)\./.exec(description ?? "")?.[1] ?? "";
+    return [...listed.matchAll(/`([^`]+)`/g)].map((match) => match[1] ?? "");
+  }
+
+  /** The name every response gives the shared RouterRefusalSubjectHeader. */
+  function refusalHeaderNames(): string[] {
+    const found: string[] = [];
+    for (const [, response] of entries(at(doc, "components", "responses"))) {
+      for (const [name, header] of entries(at(response, "headers"))) {
+        if (at(header, "$ref") === "#/components/headers/RouterRefusalSubjectHeader") {
+          found.push(name);
+        }
+      }
+    }
+    return found;
+  }
+
+  it("spells REFUSAL_SUBJECT_HEADER the header name the contract declares", () => {
+    const names = refusalHeaderNames();
+    expect(names.length, "no response declares RouterRefusalSubjectHeader").toBeGreaterThan(0);
+    for (const name of names) {
+      expect(
+        name,
+        "the vendored contract renamed the refusal-subject header — update " +
+          "REFUSAL_SUBJECT_HEADER in src/sdk/routerErrors.ts",
+      ).toBe(REFUSAL_SUBJECT_HEADER);
+    }
+  });
+
+  it("reads the body's `refusal_subject`, a string field of RouterErrorResponse", () => {
+    const property = refusalSubjectProperty();
+    expect(
+      property,
+      "RouterErrorResponse no longer declares `refusal_subject` — update the body fallback " +
+        "in src/sdk/routerErrors.ts and src/sdk/models.ts",
+    ).toBeDefined();
+    expect(at(property, "type")).toBe("string");
+  });
+
+  it("reads every RouterSpendBudgetDetail field, and the two RouterErrorResponse fields that carry one", () => {
+    // `BudgetExceeded.budget` / `.blockingBudgets` read these by wire name. A
+    // sync that adds or renames one should redden here rather than have the
+    // parser drop it without a word.
+    const schema = at(doc, "components", "schemas", "RouterSpendBudgetDetail");
+    const declared = entries(at(schema, "properties")).map(([name]) => name);
+    expect(declared.length, "could not read RouterSpendBudgetDetail.properties").toBeGreaterThan(0);
+    expect(
+      [...declared].sort(),
+      "update SPEND_BUDGET_DETAIL_FIELDS, SpendBudgetDetail and parseSpendBudget in " +
+        "src/sdk/routerErrors.ts",
+    ).toEqual([...SPEND_BUDGET_DETAIL_FIELDS].sort());
+    // The parser drops an entry missing one of the first three, so those must
+    // be exactly the fields the contract requires.
+    expect(at(schema, "required")).toEqual(SPEND_BUDGET_DETAIL_FIELDS.slice(0, 3));
+    // `parseSpendBudget` keeps the identifiers only as strings and the amounts
+    // only as integers, so a retyped field would be dropped without a word.
+    const types = Object.fromEntries(
+      SPEND_BUDGET_DETAIL_FIELDS.map((name) => [name, at(schema, "properties", name, "type")]),
+    );
+    expect(types, "update parseSpendBudget in src/sdk/routerErrors.ts").toEqual({
+      scope_kind: "string",
+      resets_at: "string",
+      set_by: "string",
+      id: "string",
+      scope_id: "string",
+      mode: "string",
+      limit_micro_usd: "integer",
+      spent_micro_usd: "integer",
+      limit_credits: "integer",
+      spent_credits: "integer",
+    });
+    const ref = "#/components/schemas/RouterSpendBudgetDetail";
+    const properties = at(doc, "components", "schemas", "RouterErrorResponse", "properties");
+    expect(at(properties, "budget", "$ref")).toBe(ref);
+    expect(at(properties, "blocking_budgets", "type")).toBe("array");
+    expect(at(properties, "blocking_budgets", "items", "$ref")).toBe(ref);
+  });
+
+  it("lists REFUSAL_SUBJECTS exactly as the contract's closed vocabulary", () => {
+    const fromHeader = vocabulary(
+      text(at(doc, "components", "headers", "RouterRefusalSubjectHeader", "description")),
+    );
+    const fromBody = vocabulary(text(at(refusalSubjectProperty(), "description")));
+    // Guard the prose parse itself: an empty read would make the comparison
+    // below vacuous rather than wrong.
+    expect(fromHeader.length, "could not read the header's closed vocabulary").toBeGreaterThan(0);
+    expect(fromHeader, "update REFUSAL_SUBJECTS in src/sdk/routerErrors.ts").toEqual([
+      ...REFUSAL_SUBJECTS,
+    ]);
+    expect(fromBody, "update REFUSAL_SUBJECTS in src/sdk/routerErrors.ts").toEqual([
+      ...REFUSAL_SUBJECTS,
+    ]);
   });
 });

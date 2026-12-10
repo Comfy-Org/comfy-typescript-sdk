@@ -49,12 +49,31 @@ export {
   MIN_REQUEST_TIMEOUT_MS,
   nextPollDelayMs,
   RequestHandle,
+  type CostEstimate,
   type QueueUpdate,
+  type GetOptions,
   type SubmitOptions,
   type SubscribeOptions,
   type WaitOptions,
 } from "./modelRequests.js";
 export { MAX_REQUEST_ID_LENGTH } from "./modelRoutes.js";
+export {
+  DEFAULT_REALTIME_CONNECT_TIMEOUT_MS,
+  readRealtimeBlock,
+  realtime,
+  REALTIME_BEARER_SUBPROTOCOL_PREFIX,
+  REALTIME_CLOSE_CODES,
+  REALTIME_SUBPROTOCOL,
+  type RealtimeAuthMethod,
+  type RealtimeCloseEvent,
+  type RealtimeConnection,
+  type RealtimeConnectOptions,
+  type RealtimeEvent,
+  type RealtimeMessageEvent,
+  type RealtimeSession,
+  type RealtimeSocket,
+  type RealtimeTransport,
+} from "./realtime.js";
 export {
   DEFAULT_COLLECT_BUDGET_MS,
   DEFAULT_RETRY_BASE_DELAY_MS,
@@ -63,14 +82,23 @@ export {
   type RetryOptions,
 } from "./retry.js";
 export { Asset, AssetFactory } from "./assets.js";
+export {
+  Projects,
+  type Project,
+  type ProjectCallOptions,
+  type ProjectList,
+  type ProjectMember,
+  type ProjectMemberList,
+} from "./projects.js";
 export { Workflow, WorkflowFactory, type WorkflowGraph } from "./workflows.js";
-export { Job, JobFactory } from "./jobs.js";
+export { Job, JobFactory, type JobSummary } from "./jobs.js";
 export { Output } from "./outputs.js";
 export type { ComfyEvent, Log, OutputReady, Preview, Progress, StatusChange } from "./events.js";
 export {
   BlobNotFound,
   ComfyError,
   type ComfyErrorOptions,
+  type FailureCategory,
   Forbidden,
   HashMismatch,
   IdempotencyKeyReuse,
@@ -81,6 +109,8 @@ export {
   MissingCredentials,
   NotFound,
   QueueFull,
+  RateLimited,
+  RealtimeUpgradeFailed,
   Unauthorized,
   WorkflowFormatUi,
 } from "./exceptions.js";
@@ -91,8 +121,8 @@ export {
  * `routerErrors.RouterError`. Also reachable as `@comfyorg/sdk/errors`.
  *
  * They are namespaced rather than flattened into the exports above because
- * three of the eighteen names (`Unauthorized`, `Forbidden`,
- * `InsufficientCredits`) are already taken here by the workflow-API
+ * four of the twenty-three names (`Unauthorized`, `Forbidden`,
+ * `InsufficientCredits`, `RateLimited`) are already taken here by the workflow-API
  * exceptions, which descend from `ComfyError`. See `./routerErrors.ts`.
  */
 export * as routerErrors from "./routerErrors.js";

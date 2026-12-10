@@ -11,11 +11,418 @@ remain the authoritative record for those versions.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
 <!--
 Add user-visible changes here under Added / Changed / Deprecated / Removed /
 Fixed / Security. Internal-only changes (refactors, tests, CI) do not need an
 entry. See CONTRIBUTING.md.
 -->
+
+### Added
+
+- **Comfy Cloud projects (preview, for workspaces with Projects enabled).**
+  `new Comfy({ projectId })` sets a default project, and `submit()`, `run()`
+  and the `client.assets.from*` constructors take a per-call `projectId` that
+  wins over it; an empty per-call `projectId` counts as unset. The id is sent
+  as `X-Comfy-Project-ID` to the API origin on job submission and asset
+  uploads only (with a project set, the dedup check uses
+  `POST /assets/from-hash` instead of `HEAD /assets/by-hash`); a redirect on
+  those calls is refused, not followed. It is checked locally (1 to 128 visible
+  ASCII characters) before any request. With no project set, requests are
+  unchanged. `client.projects` lists, creates (sending only `name` and
+  `description`) and reads projects and manages their members (`list`,
+  `create`, `get`, `listMembers`, `setMember`, `removeMember`). A workspace
+  without Projects raises `Forbidden` with code `projects_not_available`. `permission_denied` and `project_frozen` now raise
+  `Forbidden` on every route, not only on `client.projects`. Concurrent
+  commits of one asset handle now share a single upload. An asset handle
+  belongs to one project; using it in a job in another project throws a
+  `ComfyError` with code `asset_project_mismatch`.
+
+### Changed
+
+- **The queue's status, submit and cancel reads are bounded.**
+  `comfy.models.submit`, `handle.status()`, `handle.cancel()` and the poll
+  loop behind `handle.events()`, `handle.get()` and `comfy.models.subscribe`
+  used to buffer those answers whole, once per poll. A status or cancel 2xx
+  past 1 MiB now rejects with `invalid_response` (its
+  `details.maxEnvelopeBytes` names the limit, and `details.queuedRequestId`
+  the request, so a `subscribe` caller can still reach it) and is not retried.
+  An explicit `maxBytes` on `get()` or `subscribe()` raises the status read's
+  limit to match (`null` lifts it), so a request whose status answer is that
+  large stays collectable — after a failed `subscribe`, through
+  `comfy.models.handle(model, details.queuedRequestId).get({ maxBytes })`,
+  since a second `subscribe` submits a new request. Submit's 2xx acceptance, which carries the only
+  copy of the new request's id, is read to 16 MiB instead, and a refusal
+  carries the call's `idempotencyKey`. An error body past the limit is
+  truncated instead, and still raises the typed router error its status and
+  `X-Comfy-Error-Type` name. The result read keeps its own `maxBytes`.
+
+### Fixed
+
+- **An `estimated` quote whose lower bound is above its upper bound now reads
+  as no quote.** `handle.estimate` is `null` for it, as it already is for a
+  range missing a bound, instead of handing back a reversed range nobody can
+  act on. The bounds are compared as exact decimals, so two figures that
+  differ only past a `number`'s precision are still ordered correctly. A
+  quote whose `min_amount_cents` is above its `max_amount_cents` reads as no
+  quote too, even when its dollar bounds are in order.
+- **A quote whose cents do not match its dollars now reads as no quote.**
+  `handle.estimate` is `null` when `amount_cents`, `min_amount_cents` or
+  `max_amount_cents` is not the dollar figure beside it in cents (allowing for
+  the dollar string's rounding to eight decimals, however few it writes), or
+  when any cents or credits figure is
+  negative, instead of handing a budget check a figure the dollars contradict.
+
+## [0.6.0] - 2026-11-25
+
+### Added
+
+- **`droppedParams` on the `RequestHandle` `comfy.models.submit` resolves
+  to.** It reads the acceptance's `X-Comfy-Router-Dropped-Params` header the
+  same way `models.run` reads its own: one entry per native field the
+  `model_provider` leg will drop, and why. `null` means nothing was said — no
+  header, or a handle rebuilt by `comfy.models.handle`, since the queued
+  status and result routes never carry it. The result `handle.get()` and
+  `comfy.models.subscribe` resolve to carries the same disclosure on its own
+  `droppedParams`. Unlike `estimate` an idempotent replay still carries one,
+  but it is the disclosure that submit response received: Router may recompute
+  it on replay, so after a translator update it can differ from the original
+  submission's.
+- **`budget` and `blockingBudgets` on `routerErrors.BudgetExceeded`**, read
+  from the `402` body's `budget` and `blocking_budgets` and typed as the new
+  `routerErrors.SpendBudgetDetail` (frozen, camelCased:
+  `scopeKind`, `resetsAt`, `setBy`, and the Owner-visible `id`, `scopeId`, `mode`,
+  `limitMicroUsd`, `spentMicroUsd`, `limitCredits`, `spentCredits`). `budget`
+  is `undefined` and `blockingBudgets` is empty when the body carries none; an
+  Owner-visible field the body left out stays absent, never zero. An entry
+  whose `scope_kind`, `resets_at` or `set_by` is missing or blank is dropped,
+  and an amount is kept only as the safe integer the contract's `int64` allows.
+- **Two more Router error classes, `routerErrors.BudgetExceeded` and
+  `routerErrors.BudgetCheckUnavailable`**, for the spend-cap buckets the
+  vendored Router contract now declares. `BudgetExceeded` (`budget_exceeded`,
+  `402`) is a hard spend cap that has been reached: it is not
+  `InsufficientCredits` (the workspace is out of credits), and sending the
+  same request again is refused the same way, so it is not retried.
+  `BudgetCheckUnavailable` (`budget_check_unavailable`, `503`) is a hard spend
+  cap that could not be checked: it clears on its own, `models.run` retries it
+  on its ordinary backoff like `service_unavailable`, and `retryAfter` carries
+  the `Retry-After` delay the contract asks a manual re-send to wait. On
+  `comfy.models.run` both surface as a `ComfyError` whose `code` is the
+  bucket. Both are `RouterError`s, and `ROUTER_ERROR_TYPES` now lists
+  twenty-three buckets.
+- **`respondAsync` on `comfy.models.run`.** Opt in to sending
+  `Prefer: respond-async` so Router can hand a slow model off to the queue
+  instead of holding the connection. On a `202` carrying
+  `Preference-Applied: respond-async`, `run` polls the returned handle through
+  the existing queued reads and resolves to the same `RunResult` a `200` gives;
+  the polls do not bill again. Off by default — a call without it sends no
+  `Prefer` header — and a `200` answered despite the header is returned as
+  before. A same-key retry without the option follows the replayed handoff
+  (`Idempotent-Replayed`, which Router sends without `Preference-Applied`);
+  any other `202` without `Preference-Applied` is still
+  `unexpected_response`. Failures after the handoff raise the same
+  `ComfyError` the `200` path does (not `routerErrors.*`), each carrying
+  `details.queuedRequestId` — as does the caller's own abort, which stays
+  their `AbortError`, unless its reason is an object the SDK cannot copy (a
+  custom `Error` subclass), which is rethrown untouched — and a deadline that
+  runs out after the generation finished does not cancel it.
+- **`refusalSubject` on `routerErrors.RouterError`, and the
+  `REFUSAL_SUBJECTS` list.** A `ContentPolicyViolation` now says which input
+  or output was refused (`"output_audio"`, `"input_image"`, …) when Router
+  names one, read from the `X-Comfy-Refusal-Subject` header and falling back
+  to the body's `refusal_subject`, so a caller can drop the one refused part
+  and retry. `null` when the response names none. It is not narrowed to the
+  ten documented values: treat an unknown value as unspecified. Only the
+  queued surface raises `RouterError` — `submit`, and a refused completion
+  from `subscribe` or `RequestHandle.get()`; `RequestHandle.status()` and
+  `RequestHandle.events()` report a refused completion as data on
+  `QueueUpdate` rather than throwing. Router does not yet send a subject on a
+  terminal queue status, so a refused queued completion reads `null` today;
+  `models.run` carries the value on `ComfyError.refusalSubject`.
+- **`ComfyError.refusalSubject`** — `comfy.models.run`'s
+  `content_policy_violation` now names the refused input/output, read from
+  `X-Comfy-Refusal-Subject` with a fallback to the body's `refusal_subject`;
+  `null` when unnamed.
+- **`comfy.realtime.connect(model, options)` opens a Comfy Router realtime
+  session.** Router serves its realtime models (`google/genie-4`,
+  `xai/grok-voice/realtime`) over a WebSocket upgrade, and integrators had to
+  hand-roll the URL, the auth rule and the refusal mapping. `connect` reads the
+  model's catalog entry and its `realtime` block (`connect_url`, `method`,
+  `transport`, `wire_format`, `auth`), opens `connect_url` against the
+  `comfy.models` host, sends `X-API-Key` in Node or a `comfy-bearer.<token>`
+  subprotocol entry from a browser (`idToken`, a signed-in user's short-lived
+  Firebase ID token — never a `comfyui-` API key, since subprotocol entries
+  are not redacted the way `Authorization` is), offers `comfy-realtime.v1`
+  when the block lists it, and resolves with the open socket plus its
+  `wireFormat`, `transport`, the block itself, the selected subprotocol and
+  `X-Comfy-Request-Id`. Comfy picks the serving leg; there is no client-side
+  serving table and no `provider` option. No codec is bundled. A model with no
+  `realtime` block (`realtime_unsupported_model`), or one served as a `POST`
+  session mint or over WebRTC (`realtime_unsupported_transport`), is refused
+  from the catalog data before any socket opens. `readRealtimeBlock` reads the
+  block off any catalog entry. `REALTIME_CLOSE_CODES` names the codes the
+  broker closes a session with. The catalog read and the upgrade are bounded
+  by `timeoutMs` (default `DEFAULT_REALTIME_CONNECT_TIMEOUT_MS`, 30 s). A
+  `101` that echoes the `comfy-bearer.` entry, or — when `comfy-realtime.v1`
+  was offered — selects anything other than it, is closed and rejected. Extra
+  `protocols` and the `idToken` are checked against the subprotocol token
+  grammar up front, so a comma cannot split one entry into two on the wire.
+- **`RouterError.refusalCode`** — the finer `code` a realtime refusal body
+  carries (`router.realtime.session_already_live`, say), beside the coarse
+  `errorType`; `null` on every response without one.
+- **`RealtimeUpgradeFailed`** (`code: "realtime_upgrade_failed"`), raised when
+  an upgrade fails on a WebSocket transport that cannot read why — a
+  browser's, or Node's built-in one.
+- **`ws` is an optional peer dependency.** When it is installed, `connect`
+  uses it in Node and a refused upgrade raises the typed `routerErrors` class
+  instead of `RealtimeUpgradeFailed`.
+- **A queued submit's cost quote is on the handle.** When Router quotes a
+  request on admission, `comfy.models.submit` now reads it into
+  `RequestHandle.estimate`, a new exported `CostEstimate`: `source` as the
+  server's open string, `isExact` / `isEstimated` / `isFree` / `isUnknown` to
+  branch on (an unrecognised source reads as unknown), the dollar figures `amount` /
+  `minAmount` / `maxAmount` as decimal strings, their `*Cents` and `credits`
+  counterparts as numbers, `reason`, `currency`, `provider`, `model`,
+  `pricingAsOf`, and the untouched `raw` object. `estimate` is `null` when no
+  quote is available — none sent, one that could not be read, an idempotent
+  replay, or a handle rebuilt by `comfy.models.handle` — and `null` never means
+  free. A malformed quote never fails the submit.
+- **A typed `RateLimited` for the v2 `rate_limited` code.** A `429` whose
+  envelope names `rate_limited` now raises `RateLimited`, exported from the
+  package root and a `ComfyError` like the rest, instead of a bare
+  `ComfyError`. The v2 contract documents the code as the caller being past a
+  request rate limit. In practice that is one possible cause, not the only one:
+  a job submit can also be answered with it when the server is temporarily
+  unable to admit the submission for a reason that has no code of its own.
+  Nothing structured tells the two apart, and `message` is not guaranteed to
+  either; back off, for `retryAfter` when it is set. `retryAfter` carries the
+  server's `Retry-After`, or `null` when it named none. It is distinct from
+  `QueueFull` (queue depth) and is not `routerErrors.RateLimited`, which the
+  queued `comfy.models.submit` / `subscribe` surface raises for the Router
+  contract; `comfy.models.run` still reports that bucket as a `ComfyError` with
+  `code: "rate_limited"`. The low layer gains the matching `RateLimited`
+  `ApiError`.
+- **A failed job's category reads as a typed value.** The v2 contract's
+  `JobError.category` says why a user-caused failure on a serverless
+  deployment happened. `job.failureCategory` and `JobFailed.failureCategory`
+  read it as a `FailureCategory` (`invalid_input`, `content_refused`,
+  `out_of_gpu_memory`, `missing_model_or_node`, `workflow_logic` or `other`),
+  or `null` when the error names none. A string the SDK does not know reads
+  as `other`, as the contract has clients tolerate it, while
+  `job.error.category` keeps the raw string. `FailureCategory` is exported
+  from the package root.
+- **A terminal `statusChange` event carries the job's error.** The stream's
+  status frame declares only the status, so on a terminal status other than
+  `succeeded` the SDK now reads the job once, moves the handle to that state
+  and yields the status with `error` set to what `job.error` then holds. If
+  that read fails, or finds the job not yet terminal, the status is yielded
+  without an `error`, the handle is left as it was and the stream raises
+  nothing it did not before. The same event from the poll fallback
+  carries the error too.
+- **Two more Router error classes, `routerErrors.ResultExpired` and
+  `routerErrors.ByokCredentialRejected`**, for the buckets the vendored Router
+  contract now declares. `ResultExpired` (`result_expired`, `410`) is a queued
+  request that finished but whose result is no longer stored: collecting it
+  again answers the same way, so do not retry it, and submit a new request to
+  run the model again. `ByokCredentialRejected` (`byok_credential_rejected`,
+  `401`) is the model provider refusing the key you supplied for it, which is
+  not `Unauthorized` (your Comfy credential) and not `ProviderError` (a
+  provider failure): check the key stored for that provider. Both are
+  `RouterError`s, and `ROUTER_ERROR_TYPES` now lists twenty-one buckets.
+
+### Changed
+
+- The v2 spec is synced to the current contract and `src/low/generated` is
+  regenerated. `ComfyLow.listJobs` is now a spec operation, so
+  `OPERATION_IDS` lists it.
+- **`RequestHandle.get()` / `models.subscribe()` now return the `binary` arm
+  of `RunResult` when the queued result route answers a non-JSON
+  `Content-Type`**, matching `models.run` and the Router spec's `*/*` arm. The
+  result request now sends `Accept: application/json, */*;q=0.9` and is read
+  within the same `DEFAULT_MAX_RESPONSE_BYTES` cap `run` applies. Not reachable
+  on today's Router, which refuses binary models at submit; forward-compatible
+  only.
+- **A queued result route answering `200` with an empty body now raises
+  `invalid_response`** instead of resolving to `{ kind: "json", data: {} }`.
+  An empty `200` is a truncated or malformed response, not a result.
+- **A queued result `200` with no `Content-Type` whose body is not JSON
+  (including invalid UTF-8) now resolves as `kind: "binary"` with
+  `contentType: ""`** instead of raising `invalid_response`, as `run` does. A
+  body that declares a JSON type and does not parse still raises
+  `invalid_response`.
+- **A queued result larger than `DEFAULT_MAX_RESPONSE_BYTES` now raises
+  `response_too_large`** where it used to be read with no limit. `get()` and
+  `subscribe()` take a per-call `maxBytes` with the same meaning as
+  `models.run`'s (`null` disables the cap), and the request stays collectable,
+  so a later `get()` with a larger cap still fetches it. The error carries the
+  queued request's id as `details.queuedRequestId`, which is how a
+  `subscribe()` caller — who gets no handle back — reaches it. `get()` takes
+  the new `GetOptions` (`WaitOptions` plus `maxBytes`), so `events()` no
+  longer accepts a cap it would ignore. The cap applies to the result `200`
+  only: a `202` from the result route is diagnosed without reading its body,
+  and an error answer is truncated rather than refused, so it still reports
+  its own diagnosis.
+- **An error body under a `maxBytes` smaller than 1 MiB is now read to 1 MiB
+  before it is truncated**, on `models.run` and the queued result read alike,
+  so a small result cap no longer cuts the envelope a body-only `error_type`
+  or a validation `detail[]` is parsed from. `models.run` also drops the body
+  of a `2xx` other than `200` unread, so an oversized `202` reports
+  `unexpected_response` rather than `response_too_large`.
+- **A compressed response is measured by its decoded bytes.** The
+  `Content-Length` of a body whose `Content-Encoding` `fetch` decodes (`gzip`,
+  `deflate`, `br`, `zstd`) counts the encoded bytes, while `maxBytes` caps the
+  decoded ones, so it no longer refuses such a response before reading it; the
+  bytes read are counted against the cap as before. Any other coding,
+  `identity` included, reaches the reader undecoded, so its `Content-Length`
+  still refuses before the read. `maxBytes` also now rejects a fraction with a `TypeError` at the
+  call, as it already did `NaN` and negatives, rather than failing inside the
+  read as `response_too_large`.
+- **Breaking (`@comfyorg/sdk/low` types):** the low layer's `JobMetadata`,
+  `JobListItem` and `JobListPage` types now come
+  from the vendored v2 spec, which declares the `GET /api/v2/jobs` list. The
+  hand-written copies they replace had drifted from it: `JobListItem.status`
+  is now the `JobStatus` union rather than `string`, `create_time` and
+  `update_time` are required, `release_version` is declared, and
+  `deployment_id` is no longer a declared field (it is still read, if sent,
+  into `JobSummary.deploymentId`). `JobListPage` is an alias of the generated
+  `JobList`. A `JobListItem` literal without `create_time`/`update_time` no
+  longer compiles, and `item.deployment_id` is now `unknown` — narrow it before
+  use.
+
+### Fixed
+
+- `job.events()` now ends with a typed error (`Unauthorized` with code
+  `credential_expired`, `Forbidden`, or `NotFound`) when the server sends the
+  terminal `error` event, instead of silently reconnecting.
+- **A non-envelope `{message}` error body now keeps the server's message.** The server's request-decoder `400` and its body-size-limit `413` answer `{"message": "<diagnostic>"}` rather than an `ErrorEnvelope`, and that response used to collapse to `HTTP <status>` with the diagnostic lost. The message is now kept; the error's `code` is still the status-derived one (`"error"` for a `400` or `413`), and an envelope's own non-empty message still wins when a body carries both.
+
+## [0.5.0] - 2026-10-10
+
+### Added
+
+- **The rest of a job's state is readable off the handle.** `Job` held the
+  whole v2 job model privately and re-exported four fields, so a caller who
+  wanted a run's duration had to cast past `private` to reach the timestamps.
+  Eight read-only accessors now cover the remainder of the wire contract:
+  `createdAt` and `expiresAt` (`Date`), `startedAt` and `completedAt`
+  (`Date | null` — both are nullable on the wire, and a duration is
+  `completedAt` minus `startedAt`), `progress`, `queuePosition`, `metrics` and
+  `urls`. They read whatever state the handle currently holds, exactly like
+  `id`/`status` — nothing re-fetches implicitly — and the object-valued three
+  hand back a snapshot copy so editing the result cannot rewrite the handle's
+  own links. `progress` is the same `Progress` the event stream yields (which
+  now also carries `currentNodeClass`). Comfy Cloud's poll response has been
+  reported to carry `progress: null` even for a running job, so
+  `job.events()` remains the live-progress source there. Where the wire field is nullable, an absent or unusable value
+  reads as "none" rather than as an `Invalid Date` or an empty snapshot; where
+  it is required and non-nullable (`createdAt`, `expiresAt`, `urls`) a
+  response that omits it raises `ComfyError` (`unexpected_response`) instead
+  of handing back a `Date` that silently compares false against everything, or
+  a `{}` typed as a full set of links.
+- **Job labels: `submit()` takes `metadata`, and `client.listJobs()` finds
+  jobs by it.** `metadata` is a map of your own string keys to string values,
+  sent as the body's `metadata`; a submit without it sends the same request
+  as before. `job.metadata` returns the labels (an empty object when there
+  are none). `client.listJobs({ metadata, limit, signal })` lists your jobs
+  newest first, filtered by up to three labels, as an async iterator that
+  fetches page by page; a 429 on a page is retried as `submit()` retries one.
+  The SDK also checks each listed job against the filter, so a server that
+  ignores it yields only matching jobs. A `next_cursor` the walk has already
+  followed raises `ComfyError` with code `unexpected_response` instead of
+  fetching the same pages forever.
+  A rejected map raises `ComfyError` with code `metadata_invalid`. Needs a
+  server that supports job metadata: Comfy Cloud answers a labelled submit
+  with `metadata_not_supported` and the list with `not_implemented` (501),
+  and a self-hosted proxy keeps no labels (a filtered list yields nothing
+  there).
+- **`RunJsonResult.replayed` / `RunBinaryResult.replayed`** — `true` when
+  Router served the call from its `Idempotency-Key` record (`Idempotent-Replayed`)
+  rather than by running the model again, so a replayed result can be told from
+  a fresh charge: a replay restates the original run and is not billed a second
+  time, so a spend tracker must skip it rather than add it up again. Derived
+  from the header's PRESENCE, because Router omits it on a fresh run rather
+  than sending `false`. It happens on this SDK's own collect loop (the same-key
+  re-send after a paced `409`/`504`) and on a caller's own retry under a
+  supplied `idempotencyKey`. Always `false` from `RequestHandle.get()` — the
+  queued result route carries no replay marker — so deduplicate re-collection
+  by `RequestHandle.requestId` instead. OPTIONAL on both interfaces for the
+  same source-compatibility reason as `creditsUsed` below; every result this
+  SDK returns sets it.
+- **`creditsUsed` on a run result — what Router priced the call at.** Both
+  arms of `RunResult` (`RunJsonResult` and `RunBinaryResult`) now carry the
+  `X-Comfy-Credits-Used` response header. The queued result
+  (`RequestHandle.get()`, and so `comfy.models.subscribe`) reads it too, but
+  the contract does not declare it on the queued result route, so there it is
+  unpinned: expect `null`, and reconcile spend against the workspace ledger if
+  it matters (calling `run` for the price is a second, billed generation).
+  Typed `string | null`, verbatim off the wire:
+  the value is decimal and a caller reconciling money should parse it
+  deliberately rather than receive a float this SDK chose the rounding of.
+  Three caveats it is worth reading the TSDoc for — it is a price rather than
+  a settled ledger entry, `null` means "not reported" and never "free", and a
+  reported `"0"` is a real cost, so branch on presence (`creditsUsed != null`)
+  rather than on the value being non-zero. A blank header is normalized to
+  `null` for that last reason: passed through, `""` would clear a presence
+  check and then read as a cost of zero. The field is OPTIONAL on both
+  interfaces so that a consumer's own `RunJsonResult`/`RunBinaryResult`
+  literal — a test double written against `0.4.0`, which shipped these
+  interfaces without it — keeps compiling; every result this SDK returns sets
+  it. Success-only, per the Router contract: the header is written on the path
+  that returns a result, so a Router refusal carries no cost. A priced `200`
+  that the SDK then refuses client-side (`response_too_large`, a body-read
+  timeout, an empty or non-JSON body) throws a `ComfyError` with no cost on
+  it, so reconcile those failures against the workspace ledger.
+- **`routerErrors.QueueBacklogFull`** for the `queue_backlog_full` bucket: a
+  queued submit refused with `429` because you already have too many queued
+  requests waiting. Nothing was submitted or charged; submit again once some
+  of your queued requests finish. It shares `429` with
+  `ConcurrencyLimitExceeded`, and `errorType` tells them apart.
+
+### Changed
+
+- **Breaking:** `new Comfy()` now resolves `COMFY_API_KEY`, matching the Python
+  SDK. The class client takes its credential from the explicit `apiKey` option,
+  then from `COMFY_API_KEY` in the environment (trimmed; blank counts as unset,
+  and it is read per construction), then — targeting Comfy Cloud, which always
+  requires one — throws `MissingCredentials` at construction naming both ways to
+  supply it, before any request. `comfy.models.*` already read that variable;
+  the class client did not, so `new Comfy()` used to send no `Authorization`
+  header and come back with a bare `401` from the server. Pointing
+  `COMFY_BASE_URL` at another deployment keeps the keyless flow: an unresolved
+  key there is not an error and means "send no credentials". A `COMFY_API_KEY`
+  set in the environment, though, is now sent to that deployment too, as the
+  Python SDK does — unset it for a keyless target. The
+  `new Comfy({ apiKey: process.env.COMFY_API_KEY })` workaround in the README
+  is gone. **Note for callers who relied on the old behaviour:** `new Comfy()`
+  against Comfy Cloud with no key anywhere now throws locally instead of failing
+  on the first call, and an `apiKey` that is not a string — including `null`, as
+  a JSON config file spells "absent" — now throws a `TypeError` at
+  construction. Pass `undefined` (or omit the field) to fall back to the
+  environment.
+
+### Fixed
+
+- **`idempotencyKey` is now stamped onto _every_ error `comfy.models.run` and `comfy.models.submit` throw, including raw transport failures and aborts.** Previously only the `run` response-path `ComfyError` carried it; undici's transport-failure `TypeError` ("fetch failed"), an already-aborted signal's `AbortError`, and the queue path's `RouterError` (e.g. a bare `502` `ProviderError`) all escaped without it. On a transport failure the server never minted an `X-Comfy-Request-Id`, so the key is the only value that correlates the failure to the server-side record. It is now attached as an own `idempotencyKey` property on the raw throwable (its class, `name`, message and stack are otherwise untouched), and `routerErrors.RouterError` gained a typed `idempotencyKey` field. A failure to collect a generation additionally carries the `Retry-After` pace Router named, rather than reporting none. Where the throwable is one the caller owns and other calls share — an `AbortController`'s `signal.reason`, which `fetch` hands to every concurrent call on that controller — each call receives an equivalent per-call error carrying ITS OWN key instead, so no caller reads a key belonging to another generation and `controller.signal.reason` is left unmodified. Mirrors the Python SDK's `exceptions.translating(idempotency_key=…)`.
+- **The `droppedParams` doc comments now match the vendored Router contract.**
+  The TSDoc on `parseDroppedParams` and `RunJsonResult.droppedParams` still
+  described the pre-sync spec: it called the declared
+  `X-Comfy-Router-Dropped-Params` schema a defect that would be reverted, and
+  said only an explicit `modelProvider` translation could populate the field.
+  The spec declares that header as one JSON-encoded string deliberately — each
+  entry is a sentence carrying commas of its own — and names an automatic
+  `fallback_provider` retry as a second producer, so a call that never set
+  `modelProvider` can still come back with a non-null `droppedParams`. Comments
+  only; the parsing and the header handling are unchanged.
+- `retryAfter` on a `ComfyError` from a `Comfy` method (`submit()`,
+  `client.jobs.get()`, asset and output calls) now carries the server's
+  `Retry-After` on every error. Only `QueueFull` kept it before; every other
+  error had `null` even when the header was sent.
+- `submit()` waits at least one second before re-sending after a 429. A
+  `Retry-After: 0` used to re-send at once, over and over, for the whole
+  one-minute retry budget.
+
+## [0.4.0] - 2026-09-18
 
 ### Added
 
@@ -485,7 +892,12 @@ First public release of the Comfy API v2 TypeScript SDK (`@comfyorg/sdk`).
   Cloud, and serverless: upload and dedup inputs, submit a workflow, follow it
   (poll or SSE), and download outputs. Requires Node >= 22.
 
-[Unreleased]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.1.9...v0.2.0
 [0.1.9]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.1.7...v0.1.8

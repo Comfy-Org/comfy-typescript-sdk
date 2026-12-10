@@ -4,8 +4,8 @@
  *
  * Router answers every failure with a coarse, machine-readable bucket on the
  * `X-Comfy-Error-Type` response header (and, for the request-level body
- * shape, in `error_type` as well). The bucket set is *closed* at eighteen
- * values in this release: six request-level and twelve transport-level. This
+ * shape, in `error_type` as well). The bucket set is *closed* at twenty-three
+ * values in this release: eight request-level and fifteen transport-level. This
  * module turns that value into a class an integrator can `catch`. The names
  * below are the shared set: the Python SDK spells every one of them
  * identically, so a snippet, a doc page or a forum answer transfers between
@@ -25,7 +25,9 @@
  *   } else if (err instanceof routerErrors.InvalidInput) {
  *     for (const d of err.detail) console.log(d.loc.join("."), d.type, d.msg);
  *   } else if (err instanceof routerErrors.RouterError) {
- *     console.log(err.errorType, err.requestId); // any bucket, known or not
+ *     // any bucket, known or not; `idempotencyKey` is set when the SDK stamped
+ *     // this on the `models.submit` queue path, else null
+ *     console.log(err.errorType, err.requestId, err.idempotencyKey);
  *   }
  * }
  * ```
@@ -49,22 +51,25 @@
  *   done until a class exists for it here.
  *
  * These classes are namespaced (`routerErrors.*`) rather than exported from
- * the package root because three of the eighteen names — `Unauthorized`,
- * `Forbidden`, `InsufficientCredits` — already exist at the root as
- * workflow-API exceptions descending from `ComfyError`. The Python SDK has
- * the same three at the top level of `comfy_sdk`, so both SDKs resolve the
- * collision the same way: a dedicated module, and the class names themselves
- * left untouched.
+ * the package root because four of the twenty-three names — `Unauthorized`,
+ * `Forbidden`, `InsufficientCredits`, `RateLimited` — already exist at the
+ * root as workflow-API exceptions descending from `ComfyError`, and here the
+ * root class and the `routerErrors.*` class are two unrelated classes. The
+ * Python SDK resolves the same collision differently: `comfy_sdk` re-exports
+ * ONE class object per name out of `comfy_sdk.router_exceptions`, so its root
+ * `RateLimited` is a `RouterError` and `except RateLimited` also catches a
+ * Router 429, where `instanceof RateLimited` here does not. The names match,
+ * so the name-only parity check cannot see this; it is declared in
+ * `surface-parity.test.ts`'s `router-errors-namespaced` entry instead.
  *
- * Three of the eighteen buckets — `cancelled`, `queue_timeout` and
- * `request_not_found`, the queue tier the vendored contract most recently grew
- * — are newer than the Python SDK's table. Until its twin lands they are
- * declared as leading this SDK in `surface-parity.test.ts`'s allowlist, which
- * fails once the Python side catches up so the entry cannot outlive the lag.
+ * A bucket the vendored contract grows before the Python SDK's table does is
+ * declared as leading the Python SDK in `surface-parity.test.ts`'s allowlist
+ * (`routerErrorClassesAheadOfPython`), which fails once the Python side catches
+ * up so the entry cannot outlive the lead. None is declared today.
  */
 
 /**
- * The six request-level buckets, in the order the error contract lists them.
+ * The eight request-level buckets, in the order the error contract lists them.
  *
  * Two distinctions here are load-bearing rather than cosmetic, because a
  * caller branches on them:
@@ -74,6 +79,15 @@
  * - `provider_timeout` is an *upstream* stall, not a Comfy-side deadline. A
  *   deadline that expires on our side shares the same `504` but arrives as
  *   `deadline_exceeded`.
+ *
+ * - `budget_exceeded` is **not** `insufficient_credits`. Both answer `402`,
+ *   but this one says a hard spend cap set on the workspace was reached while
+ *   the workspace may still hold credits (see {@link BudgetExceeded}).
+ *
+ * The last one, `byok_credential_rejected`, was added after the transport-level
+ * buckets: the contract lists it at the very end of its set, and it keeps its
+ * tier here, so each tier reads in the order the contract lists it. It names
+ * the caller's own PROVIDER key (see {@link ByokCredentialRejected}).
  */
 export const REQUEST_ERROR_TYPES = [
   "invalid_input",
@@ -81,22 +95,36 @@ export const REQUEST_ERROR_TYPES = [
   "provider_error",
   "provider_timeout",
   "insufficient_credits",
+  "budget_exceeded",
   "model_not_found",
+  "byok_credential_rejected",
 ] as const;
 
 /**
- * The twelve transport-level buckets, in the order the error contract lists
+ * The fifteen transport-level buckets, in the order the error contract lists
  * them. They are part of the same closed set — a caller reads one value off
  * one header — but they are raised before or around the model call rather
  * than derived from a provider response.
  *
- * The last three (`cancelled`, `queue_timeout`, `request_not_found`) are the
- * QUEUE tier: they are reported by the queued `submit`/`handle` surface, three
- * of them by status codes an older bucket already owns. In all, four HTTP
- * statuses here carry more than one bucket, and the status alone cannot tell
- * them apart — so a caller that branches on status gets the wrong answer for
- * all but the oldest member of each:
+ * The first, `budget_check_unavailable`, is listed ahead of the others because
+ * the contract places it beside `budget_exceeded`, in the middle of the
+ * request-level run; it is a transport-level bucket all the same (a spend cap
+ * that could not be CHECKED, answered `503`).
  *
+ * The last five (`cancelled`, `queue_timeout`, `request_not_found`,
+ * `queue_backlog_full`, `result_expired`) are the QUEUE tier: they are reported
+ * by the queued `submit`/`handle` surface, the first four by status codes an
+ * older bucket already owns and the last by `410`, which no other bucket uses.
+ * Counting the request-level `byok_credential_rejected` and `budget_exceeded`
+ * too, eight HTTP statuses here carry more than one bucket, and the status alone cannot tell them apart
+ * — so a caller that branches on status gets the wrong answer for all but the
+ * oldest member of each:
+ *
+ * - `401` is `unauthorized` (the caller's Comfy credential was missing or
+ *   invalid) **or** `byok_credential_rejected` (the provider refused the key
+ *   the caller supplied for it, so the Comfy credential was fine).
+ * - `402` is `insufficient_credits` (the workspace is out of credits) **or**
+ *   `budget_exceeded` (a hard spend cap was reached).
  * - `403` is `forbidden` (an entitlement decision about this caller) **or**
  *   `not_enabled` (a state of the Router rollout, nothing to do with the
  *   caller's entitlements).
@@ -106,7 +134,11 @@ export const REQUEST_ERROR_TYPES = [
  *   result of a request the caller withdrew).
  * - `429` is `concurrency_limit_exceeded` (clears when one of the caller's
  *   own in-flight calls finishes) **or** `rate_limited` (clears only when a
- *   time window rolls).
+ *   time window rolls) **or** `queue_backlog_full` (clears as the caller's own
+ *   QUEUED requests finish).
+ * - `503` is `service_unavailable` (a dependency of Router's is down) **or**
+ *   `budget_check_unavailable` (the spend cap could not be checked). Both
+ *   clear on their own and both are retried.
  * - `504` is `provider_timeout` (the partner ran out of time) **or**
  *   `deadline_exceeded` (Comfy stopped holding the connection) **or**
  *   `queue_timeout` (a queued request was never admitted).
@@ -116,6 +148,7 @@ export const REQUEST_ERROR_TYPES = [
  * the older member of each shared status.
  */
 export const TRANSPORT_ERROR_TYPES = [
+  "budget_check_unavailable",
   "unauthorized",
   "forbidden",
   "concurrency_limit_exceeded",
@@ -128,12 +161,51 @@ export const TRANSPORT_ERROR_TYPES = [
   "cancelled",
   "queue_timeout",
   "request_not_found",
+  "queue_backlog_full",
+  "result_expired",
 ] as const;
 
-/** The closed error-type set for this release: request-level, then transport-level. */
-export const ROUTER_ERROR_TYPES = [...REQUEST_ERROR_TYPES, ...TRANSPORT_ERROR_TYPES] as const;
+/**
+ * The closed error-type set for this release, in the order the contract lists
+ * it: the five oldest request-level buckets, then `budget_exceeded`
+ * (request-level) and `budget_check_unavailable` (transport-level), which the
+ * contract lists together, then `model_not_found`, the transport-level ones,
+ * and finally `byok_credential_rejected`, a request-level bucket the contract
+ * added after them. That is why this is not
+ * `[...REQUEST_ERROR_TYPES, ...TRANSPORT_ERROR_TYPES]`: each tier keeps its own
+ * order, and `router-spec-coverage.test.ts` checks the whole list and each tier
+ * against the contract.
+ */
+export const ROUTER_ERROR_TYPES = [
+  "invalid_input",
+  "content_policy_violation",
+  "provider_error",
+  "provider_timeout",
+  "insufficient_credits",
+  "budget_exceeded",
+  "budget_check_unavailable",
+  "model_not_found",
+  "unauthorized",
+  "forbidden",
+  "concurrency_limit_exceeded",
+  "client_disconnected",
+  "internal_error",
+  "deadline_exceeded",
+  "not_enabled",
+  "service_unavailable",
+  "rate_limited",
+  "cancelled",
+  "queue_timeout",
+  "request_not_found",
+  "queue_backlog_full",
+  "result_expired",
+  "byok_credential_rejected",
+] as const satisfies readonly (
+  | (typeof REQUEST_ERROR_TYPES)[number]
+  | (typeof TRANSPORT_ERROR_TYPES)[number]
+)[];
 
-/** One of the eighteen buckets this release knows about. */
+/** One of the twenty-three buckets this release knows about. */
 export type RouterErrorType = (typeof ROUTER_ERROR_TYPES)[number];
 
 /** `X-Comfy-Error-Type` — the coarse bucket, set on every Router error response. */
@@ -182,6 +254,48 @@ export function parseRetryAfter(headers: HeadersLike): number | null {
 }
 
 /**
+ * `X-Comfy-Refusal-Subject` — which input or output a content-policy refusal
+ * was about. Mirrored in the body as `refusal_subject`; see
+ * {@link RouterError.refusalSubject}.
+ */
+export const REFUSAL_SUBJECT_HEADER = "X-Comfy-Refusal-Subject";
+
+/**
+ * The refusal subjects the upstream Router contract documents, for
+ * autocomplete and for a caller who wants to enumerate them.
+ *
+ * Pinned to `spec/router-openapi.yaml` by `router-spec-contract.test.ts`,
+ * along with {@link REFUSAL_SUBJECT_HEADER} and the body's `refusal_subject`:
+ * the contract lists this closed vocabulary in the header's and the body
+ * field's descriptions, and a sync that changes it fails that test.
+ *
+ * The bare `input` / `output` name the side when the provider did not name a
+ * modality; the other eight name the side and the modality both.
+ *
+ * {@link RouterError.refusalSubject} is deliberately NOT narrowed to this list,
+ * for the same reason `errorType` is not narrowed to
+ * {@link ROUTER_ERROR_TYPES}: a newer server may name a subject this release
+ * has not heard of, and that value reaches the caller verbatim. Treat a value
+ * outside this list as unspecified — as if Router had named no subject — rather
+ * than switching exhaustively over it.
+ */
+export const REFUSAL_SUBJECTS = [
+  "input",
+  "output",
+  "input_text",
+  "input_image",
+  "input_video",
+  "input_audio",
+  "output_text",
+  "output_image",
+  "output_video",
+  "output_audio",
+] as const;
+
+/** One of the ten refusal subjects this release knows about. */
+export type RefusalSubject = (typeof REFUSAL_SUBJECTS)[number];
+
+/**
  * One model-level validation failure, in the FastAPI `detail[]` form.
  *
  * `type` is the SPECIFIC provider reason (`value_error`, `missing`,
@@ -216,6 +330,62 @@ export interface ValidationErrorDetail {
   input?: unknown;
 }
 
+/**
+ * One hard spend budget, as a `402 budget_exceeded` body names it — the
+ * camelCase of the contract's `RouterSpendBudgetDetail`.
+ *
+ * Only {@link scopeKind}, {@link resetsAt} and {@link setBy} are required.
+ * The contract says the identifiers, the mode and the amounts are visible to
+ * workspace Owners, so expect them to be missing for anyone else. A missing
+ * field is left absent here, never filled with a zero, so read an absent
+ * amount as "not disclosed", never as "nothing spent".
+ *
+ * The strings are open, not unions: the contract declares no closed vocabulary
+ * for `scope_kind`, `mode` or `set_by`, and a newer server's value must reach
+ * the caller verbatim.
+ */
+export interface SpendBudgetDetail {
+  /** What the budget is set on (`scope_kind`), verbatim. */
+  readonly scopeKind: string;
+  /** When the budget resets (`resets_at`), as the ISO-8601 date-time string Router sent. */
+  readonly resetsAt: string;
+  /** Who set the budget (`set_by`), verbatim. */
+  readonly setBy: string;
+  /** The budget's id (`id`) — Owner-visible. */
+  readonly id?: string;
+  /** The id of the scope the budget is set on (`scope_id`) — Owner-visible. */
+  readonly scopeId?: string;
+  /** The budget's mode (`mode`), verbatim — Owner-visible. */
+  readonly mode?: string;
+  /** The budget's limit in millionths of a US dollar (`limit_micro_usd`) — Owner-visible. */
+  readonly limitMicroUsd?: number;
+  /** What has been spent against it, in millionths of a US dollar (`spent_micro_usd`) — Owner-visible. */
+  readonly spentMicroUsd?: number;
+  /** The budget's limit in Comfy credits (`limit_credits`) — Owner-visible. */
+  readonly limitCredits?: number;
+  /** What has been spent against it, in Comfy credits (`spent_credits`) — Owner-visible. */
+  readonly spentCredits?: number;
+}
+
+/**
+ * The wire names of every `RouterSpendBudgetDetail` field
+ * {@link SpendBudgetDetail} reads. Pinned to the vendored Router contract by
+ * `router-spec-contract.test.ts`, so a sync that adds or renames one fails
+ * there rather than being dropped here without a word.
+ */
+export const SPEND_BUDGET_DETAIL_FIELDS = [
+  "scope_kind",
+  "resets_at",
+  "set_by",
+  "id",
+  "scope_id",
+  "mode",
+  "limit_micro_usd",
+  "spent_micro_usd",
+  "limit_credits",
+  "spent_credits",
+] as const;
+
 export interface RouterErrorOptions {
   /**
    * The raw `error_type` off the wire. Defaults to the class's own
@@ -229,6 +399,12 @@ export interface RouterErrorOptions {
   httpStatus?: number | null;
   /** See {@link RouterError.retryAfter}. */
   retryAfter?: number | null;
+  /** See {@link RouterError.refusalSubject}. */
+  refusalSubject?: string | null;
+  /** See {@link RouterError.idempotencyKey}. */
+  idempotencyKey?: string | null;
+  /** See {@link RouterError.refusalCode}. */
+  refusalCode?: string | null;
 }
 
 /**
@@ -283,6 +459,71 @@ export class RouterError extends Error {
    */
   readonly retryAfter: number | null;
 
+  /**
+   * Which input or output a content-policy refusal was about — `"output_audio"`,
+   * `"input_image"`, … — off `X-Comfy-Refusal-Subject`, falling back to the
+   * body's `refusal_subject`; `null` when the response named none.
+   *
+   * Router sets it only on a {@link ContentPolicyViolation}, and only when the
+   * provider named the refused subject with a machine-readable code, so its
+   * absence is the common case and means "not said", not "the whole request".
+   * It lets a caller change the one thing that was refused rather than give
+   * up. Router names a subject on a `comfy.models.run` refusal today, which
+   * that method raises as a `ComfyError` with
+   * `code: "content_policy_violation"` carrying the same value, read the same
+   * way, on `ComfyError.refusalSubject`:
+   *
+   * ```ts
+   * try {
+   *   return await comfy.models.run(model, input);
+   * } catch (err) {
+   *   if (err instanceof ComfyError && err.code === "content_policy_violation" && err.refusalSubject === "output_audio") {
+   *     return comfy.models.run(model, { ...input, generate_audio: false });
+   *   }
+   *   throw err;
+   * }
+   * ```
+   *
+   * The surfaces that raise `routerErrors.*` read it here — the queued
+   * `submit`, and a refused completion from `subscribe` or
+   * `RequestHandle.get()` (`status()` and `events()` report a completion as
+   * data and do not throw). Router's terminal queue status does not carry a
+   * subject yet, so on a refused queued completion this is `null` until
+   * Router starts sending one; do not build a queued retry branch on it today.
+   *
+   * It is the raw string, not narrowed to {@link REFUSAL_SUBJECTS}: a newer
+   * server may send a subject this release does not know, and a caller should
+   * treat one as unspecified. It is on the BASE class, like
+   * {@link retryAfter}, so an unrecognized bucket from a newer server keeps it.
+   */
+  readonly refusalSubject: string | null;
+
+  /**
+   * The `Idempotency-Key` the failed queue call was sent under, or `null` when
+   * none was in scope.
+   *
+   * It is here for the same reason it is on `ComfyError.idempotencyKey`:
+   * on a transport failure comfy-api never minted an {@link requestId}, so the
+   * key is the only value that correlates the failure to the server-side
+   * record. A queue-path error the SDK stamps in `models.submit` (a bare `502`
+   * `ProviderError`, say) reports it here rather than as a duck-typed own
+   * property, so a caller who caught a `RouterError` can read it by type.
+   */
+  readonly idempotencyKey: string | null;
+
+  /**
+   * The finer-grained refusal reason a realtime session upgrade names in its
+   * body's `code` field (`router.realtime.session_already_live`, say), or
+   * `null` when the body carried none — which is every non-realtime response.
+   *
+   * It sits BESIDE {@link errorType} rather than replacing it: the coarse
+   * bucket stays the thing to branch on, and this is the detail that tells
+   * two refusals in the same bucket apart (a `429` for a session already live
+   * on the workspace versus one for the concurrency limit). An open string,
+   * for the same reason `errorType` is not narrowed. See `./realtime.ts`.
+   */
+  readonly refusalCode: string | null;
+
   constructor(message: string, options: RouterErrorOptions = {}) {
     super(message);
     // Restore the prototype explicitly. Extending a built-in is the classic
@@ -298,6 +539,9 @@ export class RouterError extends Error {
     this.requestId = options.requestId ?? null;
     this.httpStatus = options.httpStatus ?? null;
     this.retryAfter = options.retryAfter ?? null;
+    this.refusalSubject = options.refusalSubject ?? null;
+    this.idempotencyKey = options.idempotencyKey ?? null;
+    this.refusalCode = options.refusalCode ?? null;
   }
 }
 
@@ -332,6 +576,9 @@ export class InvalidInput extends RouterError {
  * The model's content policy refused the request. Deterministic: retrying the
  * same input will not succeed, so this is the one failure a retry policy must
  * not treat like {@link ProviderError}.
+ *
+ * What CAN succeed is a changed request, and {@link RouterError.refusalSubject}
+ * says which input or output to change when the provider named one.
  */
 export class ContentPolicyViolation extends RouterError {
   static override readonly errorType = "content_policy_violation";
@@ -356,12 +603,83 @@ export class InsufficientCredits extends RouterError {
   static override readonly errorType = "insufficient_credits";
 }
 
+/**
+ * A hard spend cap has been reached, and the answer is `402`. Sending the same
+ * request again is refused the same way while the cap stays reached, so do
+ * not retry it.
+ *
+ * It shares `402` with {@link InsufficientCredits} and is not the same thing:
+ * that one says the workspace has run out of credits, whereas this says a
+ * spend cap stopped the call, which says nothing about the credit balance.
+ * The response body's `budget` names the exhausted cap, on {@link budget}, and
+ * `blocking_budgets` lists every exhausted one, on {@link blockingBudgets}.
+ */
+export class BudgetExceeded extends RouterError {
+  static override readonly errorType = "budget_exceeded";
+
+  /** The exhausted budget the body names, or `undefined` when it named none. */
+  readonly budget: SpendBudgetDetail | undefined;
+
+  /**
+   * Every exhausted hard budget the body lists; empty when it listed none. The
+   * contract makes this list visible to the workspace Owner.
+   */
+  readonly blockingBudgets: readonly SpendBudgetDetail[];
+
+  constructor(
+    message: string,
+    options: RouterErrorOptions & {
+      budget?: SpendBudgetDetail;
+      blockingBudgets?: readonly SpendBudgetDetail[];
+    } = {},
+  ) {
+    super(message, options);
+    // Copied and frozen here too, not only by `parseSpendBudget`: a hand-built
+    // error (a test double) must not be changeable after the throw either.
+    this.budget = options.budget === undefined ? undefined : Object.freeze({ ...options.budget });
+    this.blockingBudgets = Object.freeze(
+      (options.blockingBudgets ?? []).map((entry) => Object.freeze({ ...entry })),
+    );
+  }
+}
+
 /** No such model — the `{provider}/{model}` pair is not one Router serves. */
 export class ModelNotFound extends RouterError {
   static override readonly errorType = "model_not_found";
 }
 
+/**
+ * The model provider rejected the key the caller supplied for this call, and
+ * the answer is `401`. Sending the same key again is refused the same way, so
+ * check the key stored for this provider rather than retrying.
+ *
+ * It shares `401` with {@link Unauthorized} and is not the same thing: that one
+ * says the caller's COMFY credential was missing or invalid, whereas this names
+ * the caller's own PROVIDER key. It is not {@link ProviderError} either, which
+ * reports a failure on the provider's side. An upstream `403` is the same
+ * refusal and also arrives as this `401`, with the provider's own status on
+ * `X-Comfy-Upstream-Status`.
+ */
+export class ByokCredentialRejected extends RouterError {
+  static override readonly errorType = "byok_credential_rejected";
+}
+
 // -- transport-level buckets -------------------------------------------------
+
+/**
+ * Router could not check a hard spend cap, so it refused the call, and the
+ * answer is `503`.
+ *
+ * It clears on its own, like {@link ServiceUnavailable} on the same status, and
+ * is retried the same way: `models.run` re-sends it under the call's own
+ * `Idempotency-Key` on the ordinary 5xx backoff. The contract asks a caller to
+ * wait the `Retry-After` delay first, which {@link RouterError.retryAfter}
+ * carries for a manual re-send. It is not {@link BudgetExceeded}: no cap was
+ * found to be reached.
+ */
+export class BudgetCheckUnavailable extends RouterError {
+  static override readonly errorType = "budget_check_unavailable";
+}
 
 /** Authentication is required, or the credential presented was not valid. */
 export class Unauthorized extends RouterError {
@@ -533,6 +851,38 @@ export class RequestNotFound extends RouterError {
   static override readonly errorType = "request_not_found";
 }
 
+/**
+ * A queued submit was refused because the caller already has too many queued
+ * requests waiting to run.
+ *
+ * It shares `429` with {@link ConcurrencyLimitExceeded} and is not the same
+ * thing: that one is the synchronous route's bound on calls in flight at once,
+ * whereas the queue accepts a submit at that limit and parks it — this is the
+ * separate bound on how many a caller may leave waiting, so that parking
+ * cannot mean enqueuing without end. Nothing was submitted and nothing was
+ * charged. It clears as the caller's own queued requests finish, so submit
+ * again once some of them complete.
+ */
+export class QueueBacklogFull extends RouterError {
+  static override readonly errorType = "queue_backlog_full";
+}
+
+/**
+ * The queued request existed and finished, but its result is no longer stored,
+ * so the collect has nothing to return. It answers `410` and is PERMANENT for
+ * that `request_id`: re-reading answers the same way, so do not retry it.
+ *
+ * It is deliberately not {@link RequestNotFound}, which would say the id was
+ * never valid and invite re-submitting a generation that has already run.
+ * Running the model again means submitting a new request. Under a
+ * zero-data-retention agreement a result is removed shortly after the first
+ * collect, so a second collect can raise this: store the result on your side
+ * the first time.
+ */
+export class ResultExpired extends RouterError {
+  static override readonly errorType = "result_expired";
+}
+
 type RouterErrorClass = new (message: string, options: RouterErrorOptions) => RouterError;
 
 const BY_ERROR_TYPE: Record<string, RouterErrorClass> = {
@@ -541,6 +891,8 @@ const BY_ERROR_TYPE: Record<string, RouterErrorClass> = {
   provider_error: ProviderError,
   provider_timeout: ProviderTimeout,
   insufficient_credits: InsufficientCredits,
+  budget_exceeded: BudgetExceeded,
+  budget_check_unavailable: BudgetCheckUnavailable,
   model_not_found: ModelNotFound,
   unauthorized: Unauthorized,
   forbidden: Forbidden,
@@ -554,6 +906,9 @@ const BY_ERROR_TYPE: Record<string, RouterErrorClass> = {
   cancelled: Cancelled,
   queue_timeout: QueueTimeout,
   request_not_found: RequestNotFound,
+  queue_backlog_full: QueueBacklogFull,
+  result_expired: ResultExpired,
+  byok_credential_rejected: ByokCredentialRejected,
 };
 
 /**
@@ -574,13 +929,19 @@ const BY_ERROR_TYPE: Record<string, RouterErrorClass> = {
  * here, and adding them would be a regression rather than an improvement: a
  * header-less `403` cannot be told from a `forbidden`, a header-less `429`
  * from a `concurrency_limit_exceeded`, or a header-less `504` from a
- * `provider_timeout`. The queue tier adds three more of the same shape —
- * `cancelled` shares `409`, `queue_timeout` shares `504`, and
- * `request_not_found` shares `404` — and stays out for the same reason: the
- * table keeps naming `model_not_found` for `404` and the run-route member for
- * `409`/`504`. Guessing the newer member of a shared status would relabel
- * failures this table has always classified, on exactly the responses that
- * carry the least evidence.
+ * `provider_timeout`. The queue tier adds four more of the same shape —
+ * `cancelled` shares `409`, `queue_timeout` shares `504`, `request_not_found`
+ * shares `404` and `queue_backlog_full` shares `429` — and stays out for the
+ * same reason: the table keeps naming `model_not_found` for `404` and the
+ * run-route member for `409`/`429`/`504`. So does `byok_credential_rejected`,
+ * which shares `401` with `unauthorized`: a header-less `401` keeps reading as
+ * a rejected Comfy credential, and `budget_exceeded`, which shares `402` with
+ * `insufficient_credits`: a header-less `402` keeps reading as out of credits.
+ * Guessing the newer member of a shared status
+ * would relabel failures this table has always classified, on exactly the
+ * responses that carry the least evidence. `result_expired` shares `410` with
+ * no other bucket, but the Python SDK's table maps no `410` either, so a
+ * header-less `410` raises the base {@link RouterError} here too.
  *
  * A status stays OUT of the table entirely when the plain HTTP reading does
  * not pick ONE bucket, and such a response raises the base {@link RouterError}
@@ -596,7 +957,8 @@ const BY_ERROR_TYPE: Record<string, RouterErrorClass> = {
  * - `503` from an intermediary is not Router's `service_unavailable`: that
  *   bucket is Router's own statement that a dependency of ITS is briefly down,
  *   and a gateway's `503` says nothing about whether the request ever reached
- *   Router to have such a statement made about it.
+ *   Router to have such a statement made about it. The same holds for
+ *   `budget_check_unavailable`, Router's other `503`.
  */
 const ERROR_TYPE_BY_STATUS: Record<number, string> = {
   401: "unauthorized",
@@ -617,6 +979,27 @@ export interface HeadersLike {
 interface RequestErrorBody {
   detail?: unknown;
   error_type?: unknown;
+  refusal_subject?: unknown;
+  code?: unknown;
+  budget?: unknown;
+  blocking_budgets?: unknown;
+}
+
+/**
+ * One refusal subject out of a header or body value, or `null` when the value
+ * names none: not a string, blank once trimmed, or comma-joined from two
+ * different subjects — `Headers.get` joins a repeated header with `", "`, and
+ * two subjects are not one subject. A repeat of the SAME subject (a proxy
+ * re-adding a header the origin already set) still names that one.
+ *
+ * Exported, like {@link parseRetryAfter}, so `comfy.models.run` reads
+ * `ComfyError.refusalSubject` through the same normalizer — this module
+ * imports nothing, so a shared helper has to live here rather than beside it.
+ */
+export function readRefusalSubject(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const [first, ...rest] = value.split(",").map((part) => part.trim());
+  return first === "" || rest.some((part) => part !== first) ? null : first;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -638,6 +1021,45 @@ function parseDetailEntry(raw: unknown): ValidationErrorDetail | null {
   if (isRecord(ctx)) parsed.ctx = ctx;
   if ("input" in raw) parsed.input = input;
   return parsed;
+}
+
+/**
+ * Parse one `RouterSpendBudgetDetail`, keeping it only if its three required
+ * fields are present, non-blank strings — the same rule as {@link parseDetailEntry}: a
+ * budget with no `scope_kind` is worse than no budget at all. An optional field
+ * of the wrong type is left out rather than failing the whole entry, and an
+ * amount counts only as a safe integer, since the contract declares `int64`
+ * and a JavaScript number past 2^53 no longer says which one it was.
+ * Frozen, so nothing holding the error can change what it reports.
+ */
+function parseSpendBudget(raw: unknown): SpendBudgetDetail | null {
+  if (!isRecord(raw)) return null;
+  const { scope_kind, resets_at, set_by } = raw;
+  if (!isPresent(scope_kind) || !isPresent(resets_at) || !isPresent(set_by)) return null;
+  const parsed: { -readonly [K in keyof SpendBudgetDetail]: SpendBudgetDetail[K] } = {
+    scopeKind: scope_kind,
+    resetsAt: resets_at,
+    setBy: set_by,
+  };
+  // Absent stays absent: only a field the body carried is set, so
+  // `"id" in budget` never claims one it did not.
+  if (typeof raw.id === "string") parsed.id = raw.id;
+  if (typeof raw.scope_id === "string") parsed.scopeId = raw.scope_id;
+  if (typeof raw.mode === "string") parsed.mode = raw.mode;
+  if (isAmount(raw.limit_micro_usd)) parsed.limitMicroUsd = raw.limit_micro_usd;
+  if (isAmount(raw.spent_micro_usd)) parsed.spentMicroUsd = raw.spent_micro_usd;
+  if (isAmount(raw.limit_credits)) parsed.limitCredits = raw.limit_credits;
+  if (isAmount(raw.spent_credits)) parsed.spentCredits = raw.spent_credits;
+  return Object.freeze(parsed);
+}
+
+/** A string that says something: blank is absent, as everywhere else here. */
+function isPresent(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function isAmount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
 }
 
 /** Summarize a `detail[]` array into the one-line message the exception carries. */
@@ -686,11 +1108,22 @@ export function toRouterError(status: number, headers: HeadersLike, body: unknow
   // Python SDK does with the same response.
   const errorType = headerType || bodyType || statusType;
 
+  // Header first, body second — the same order the bucket is read in. Router
+  // mirrors one onto the other, so they only disagree if something between
+  // here and Router rewrote one of them, and the header is the half this module
+  // already trusts for the bucket. A value that names no single subject says
+  // nothing and falls through, like an empty bucket.
+  const refusalSubject =
+    readRefusalSubject(headers.get(REFUSAL_SUBJECT_HEADER)) ??
+    readRefusalSubject(envelope.refusal_subject);
+
   const options: RouterErrorOptions = {
     errorType,
     requestId,
     httpStatus: status,
     retryAfter: parseRetryAfter(headers),
+    refusalSubject,
+    refusalCode: typeof envelope.code === "string" ? envelope.code : null,
   };
   // Own-property lookup only. A plain `BY_ERROR_TYPE[errorType]` would resolve
   // an `error_type` of `constructor` or `toString` off `Object.prototype` and
@@ -724,6 +1157,23 @@ export function toRouterError(status: number, headers: HeadersLike, body: unknow
       : status > 0
         ? `HTTP ${status}`
         : `the request completed with error_type '${errorType ?? ""}'`;
+
+  if (cls === BudgetExceeded) {
+    // Every entry that parses is kept and every one that does not is
+    // dropped, so a single malformed budget does not cost the caller the
+    // others. A `budget` that does not parse is `undefined`, as if absent.
+    const blockingBudgets = Array.isArray(envelope.blocking_budgets)
+      ? envelope.blocking_budgets
+          .map(parseSpendBudget)
+          .filter((b): b is SpendBudgetDetail => b !== null)
+      : [];
+    return new BudgetExceeded(message, {
+      ...options,
+      budget: parseSpendBudget(envelope.budget) ?? undefined,
+      blockingBudgets,
+    });
+  }
+
   return new (cls ?? RouterError)(message, options);
 }
 

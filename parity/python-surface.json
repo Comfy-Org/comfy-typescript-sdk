@@ -7,21 +7,26 @@
       "src/comfy_sdk/router_exceptions.py",
       "src/comfy_sdk/exceptions.py",
       "src/comfy_sdk/__init__.py",
-      "src/comfy_sdk/retry.py"
+      "src/comfy_sdk/retry.py",
+      "src/comfy_sdk/client.py"
     ]
   },
   "modelsMethods": {
     "Models": [
       "handle",
+      "list",
       "run",
       "run_detailed",
+      "schema",
       "submit",
       "subscribe"
     ],
     "AsyncModels": [
       "handle",
+      "list",
       "run",
       "run_detailed",
+      "schema",
       "submit",
       "subscribe"
     ]
@@ -33,6 +38,8 @@
     "ProviderError",
     "ProviderTimeout",
     "InsufficientCredits",
+    "BudgetExceeded",
+    "BudgetCheckUnavailable",
     "ModelNotFound",
     "Unauthorized",
     "Forbidden",
@@ -45,7 +52,10 @@
     "RateLimited",
     "Cancelled",
     "QueueTimeout",
-    "RequestNotFound"
+    "RequestNotFound",
+    "QueueBacklogFull",
+    "ResultExpired",
+    "ByokCredentialRejected"
   ],
   "routerErrorTypes": {
     "RouterError": "",
@@ -54,6 +64,8 @@
     "ProviderError": "provider_error",
     "ProviderTimeout": "provider_timeout",
     "InsufficientCredits": "insufficient_credits",
+    "BudgetExceeded": "budget_exceeded",
+    "BudgetCheckUnavailable": "budget_check_unavailable",
     "ModelNotFound": "model_not_found",
     "Unauthorized": "unauthorized",
     "Forbidden": "forbidden",
@@ -66,7 +78,10 @@
     "RateLimited": "rate_limited",
     "Cancelled": "cancelled",
     "QueueTimeout": "queue_timeout",
-    "RequestNotFound": "request_not_found"
+    "RequestNotFound": "request_not_found",
+    "QueueBacklogFull": "queue_backlog_full",
+    "ResultExpired": "result_expired",
+    "ByokCredentialRejected": "byok_credential_rejected"
   },
   "routerErrorTypeOrder": [
     "invalid_input",
@@ -74,6 +89,8 @@
     "provider_error",
     "provider_timeout",
     "insufficient_credits",
+    "budget_exceeded",
+    "budget_check_unavailable",
     "model_not_found",
     "unauthorized",
     "forbidden",
@@ -86,7 +103,10 @@
     "rate_limited",
     "cancelled",
     "queue_timeout",
-    "request_not_found"
+    "request_not_found",
+    "queue_backlog_full",
+    "result_expired",
+    "byok_credential_rejected"
   ],
   "routerErrorTypeByStatus": {
     "401": "unauthorized",
@@ -99,7 +119,9 @@
     "504": "provider_timeout"
   },
   "exportedErrorClasses": [
+    "AlreadyCompleted",
     "BlobNotFound",
+    "CancelRefused",
     "ComfyError",
     "Forbidden",
     "HashMismatch",
@@ -111,6 +133,8 @@
     "MissingAsset",
     "NotFound",
     "QueueFull",
+    "RateLimited",
+    "RouterError",
     "Unauthorized",
     "WorkflowFormatUi"
   ],
@@ -123,5 +147,16 @@
     "retry_possibly_in_flight": "False",
     "retry_collectable": "True",
     "collect_max_elapsed": "1200.0"
+  },
+  "credentialResolution": {
+    "resolver": "_resolve_api_key",
+    "apiKeyEnvVar": "COMFY_API_KEY",
+    "baseUrlEnvVar": "COMFY_BASE_URL",
+    "cloudBaseUrl": "https://cloud.comfy.org",
+    "order": [
+      "explicit",
+      "environment"
+    ],
+    "missingKeyError": "MissingApiKey"
   }
 }
