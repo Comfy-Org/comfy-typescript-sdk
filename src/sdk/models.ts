@@ -957,7 +957,11 @@ export interface Models {
    * const result = await comfy.models.subscribe(
    *   "bfl/flux-2-pro",
    *   { prompt: "a cat" },
-   *   { onQueueUpdate: (u) => console.log(u.status, u.queuePosition), timeoutMs: 300_000 },
+   *   {
+   *     onQueueUpdate: (u) => console.log(u.status, u.queuePosition),
+   *     timeoutMs: 300_000,
+   *     detachOnTimeout: true,
+   *   },
    * );
    * if (result.kind === "detached") {
    *   console.log("Collect later with request ID:", result.requestId);

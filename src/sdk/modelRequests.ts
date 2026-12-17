@@ -88,6 +88,7 @@ import {
   ERROR_TYPE_HEADER,
   errorFromCompletion,
   REQUEST_ID_HEADER,
+  RouterError,
   toRouterError,
 } from "./routerErrors.js";
 import { isRetryableStatus, nextAttemptDelayMs, resolveRetry, type RetryOptions } from "./retry.js";
@@ -1963,14 +1964,41 @@ export async function subscribe<TData = unknown>(
             return { kind: "detached", model, requestId: handle.requestId, handle };
           }
           if (!options.signal?.aborted && outcome === "ALREADY_COMPLETED") {
-            return await handle.getWithCompletion(
-              {
-                signal: options.signal,
-                timeoutMs: CANCEL_TIMEOUT_MS,
-                maxBytes: options.maxBytes,
-              },
-              options.onQueueUpdate,
-            );
+            let callbackFailed = false;
+            try {
+              return await handle.getWithCompletion(
+                {
+                  signal: options.signal,
+                  timeoutMs: CANCEL_TIMEOUT_MS,
+                  maxBytes: options.maxBytes,
+                },
+                async (update) => {
+                  try {
+                    await options.onQueueUpdate?.(update);
+                  } catch (error) {
+                    callbackFailed = true;
+                    throw error;
+                  }
+                },
+              );
+            } catch (recoveryError) {
+              if (
+                callbackFailed ||
+                options.signal?.aborted ||
+                recoveryError instanceof ComfyError ||
+                recoveryError instanceof RouterError ||
+                !(exc instanceof ComfyError) ||
+                exc.code !== "request_timeout"
+              ) {
+                throw recoveryError;
+              }
+              throw new ComfyError(exc.message, {
+                code: exc.code,
+                requestId: exc.requestId,
+                details: { ...exc.details, queuedRequestId: handle.requestId },
+                cause: recoveryError,
+              });
+            }
           }
         }
         throw exc;
