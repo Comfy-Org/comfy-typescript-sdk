@@ -1975,6 +1975,7 @@ describe("comfy.models.subscribe", () => {
       await withRouterStub(async (server) => {
         useStub(server);
         let completed = false;
+        const updates: string[] = [];
         const waiting = queueScript({
           statuses: [IN_PROGRESS],
           statusHeaders: { "Retry-After": "30" },
@@ -1994,6 +1995,9 @@ describe("comfy.models.subscribe", () => {
           {
             timeoutMs: 1_200,
             detachOnTimeout: true,
+            onQueueUpdate: (update) => {
+              updates.push(update.status);
+            },
           },
         );
         if (status === "IN_FLIGHT") {
@@ -2005,6 +2009,7 @@ describe("comfy.models.subscribe", () => {
           expect((await outcome.handle.get()).data).toEqual(PAYLOAD);
         } else {
           expect(outcome).toMatchObject({ kind: "json", data: PAYLOAD });
+          expect(updates.at(-1)).toBe("COMPLETED");
         }
         expect(server.state.requests.filter((r) => r.method === "PUT")).toHaveLength(1);
       });

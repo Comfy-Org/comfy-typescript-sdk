@@ -1498,6 +1498,14 @@ export class RequestHandle<TData = unknown> {
    * {@link RequestHandle.requestId}, not by `replayed`.
    */
   async get(options: GetOptions = {}): Promise<RunResult<TData>> {
+    return await this.getWithCompletion(options);
+  }
+
+  /** @internal */
+  async getWithCompletion(
+    options: GetOptions,
+    onCompleted?: SubscribeOptions["onQueueUpdate"],
+  ): Promise<RunResult<TData>> {
     // Before the first poll, so a bad cap is reported without spending a wait.
     const maxBytes = resolveMaxBytes(options.maxBytes, "RequestHandle.get");
     const timeoutMs = options.timeoutMs ?? null;
@@ -1505,6 +1513,7 @@ export class RequestHandle<TData = unknown> {
     let completion: QueueUpdate | null = null;
     const envelopeBytes = statusEnvelopeBytes(options.maxBytes !== undefined, maxBytes);
     for await (const update of this.follow(options, envelopeBytes)) completion = update;
+    if (completion?.completed) await onCompleted?.(completion);
     return await this.collect(completion, {
       signal: options.signal,
       budgetMs: remainingMs(deadlineAt),
@@ -1948,11 +1957,14 @@ export async function subscribe<TData = unknown>(
             return { kind: "detached", model, requestId: handle.requestId, handle };
           }
           if (!options.signal?.aborted && outcome === "ALREADY_COMPLETED") {
-            return await handle.get({
-              signal: options.signal,
-              timeoutMs: CANCEL_TIMEOUT_MS,
-              maxBytes: options.maxBytes,
-            });
+            return await handle.getWithCompletion(
+              {
+                signal: options.signal,
+                timeoutMs: CANCEL_TIMEOUT_MS,
+                maxBytes: options.maxBytes,
+              },
+              options.onQueueUpdate,
+            );
           }
         }
         throw exc;
