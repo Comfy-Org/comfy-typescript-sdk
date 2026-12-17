@@ -41,13 +41,15 @@ describe("public surface", () => {
 
   it("re-exports the Router error namespace from the package root", () => {
     expect(routerErrors.RouterError).toBeTypeOf("function");
-    expect(routerErrors.ROUTER_ERROR_TYPES).toHaveLength(23);
+    expect(routerErrors.ROUTER_ERROR_TYPES).toHaveLength(25);
     // The length assertion above counts the closed set but cannot say the new
     // members reached the package ROOT — a class added to the set and missed by
-    // the re-export would keep that count at 23 and still be unreachable to a
+    // the re-export would keep the same count and still be unreachable to a
     // caller writing `import { routerErrors }`. Name the newest buckets' classes.
     expect(routerErrors.BudgetExceeded).toBeTypeOf("function");
     expect(routerErrors.BudgetCheckUnavailable).toBeTypeOf("function");
+    expect(routerErrors.NoOutput).toBeTypeOf("function");
+    expect(routerErrors.PersistOutputsForbidden).toBeTypeOf("function");
     expect(new routerErrors.ContentPolicyViolation("boom")).toBeInstanceOf(
       routerErrors.RouterError,
     );

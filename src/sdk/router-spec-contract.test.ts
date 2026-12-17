@@ -267,6 +267,11 @@ describe("router route contract (spec/router-openapi.yaml)", () => {
   });
 });
 
+const NATIVE_KLING = {
+  method: null,
+  why: "Native Kling endpoints use provider-specific inputs and task IDs. The SDK exposes the generic model invocation and queue interfaces.",
+} as const;
+
 /**
  * Every operation the vendored contract declares, mapped to the
  * `comfy.models` method that calls it — or to `null` with the reason it is
@@ -327,6 +332,17 @@ const ROUTE_COVERAGE: Record<string, { method: keyof typeof models | null; why: 
       "the queued request's STATUS route, polled through the RequestHandle from " +
       "`comfy.models.submit`/`handle` (`RequestHandle.status`/`events`) and driven by `subscribe`.",
   },
+  listRouterModelRequests: {
+    method: null,
+    why: "The SDK submits, collects, and cancels individual requests by ID. Listing across requests needs a separate SDK API for filters and pagination.",
+  },
+  createRouterNativeKlingImageToVideo: NATIVE_KLING,
+  createRouterNativeKlingFlashImageToVideo: NATIVE_KLING,
+  createRouterNativeKlingOmniVideo: NATIVE_KLING,
+  createRouterNativeKlingFlashOmniVideo: NATIVE_KLING,
+  getRouterNativeKlingTasks: NATIVE_KLING,
+  createRouterNativeKlingTextToVideo: NATIVE_KLING,
+  createRouterNativeKlingFlashTextToVideo: NATIVE_KLING,
   cancelRouterModelRequest: {
     method: "handle",
     why:

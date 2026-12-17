@@ -1817,6 +1817,7 @@ describe("comfy.models.run retries", () => {
       [400, "content_policy_violation"],
       // Same verdict, arriving under a 5xx: still not worth replaying.
       [503, "content_policy_violation"],
+      [502, "no_output"],
     ];
     for (const [status, errorType] of cases) {
       await withRouterStub(async (server) => {

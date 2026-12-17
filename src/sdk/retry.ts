@@ -148,6 +148,10 @@ export const NO_RETRY: RetryPolicy = Object.freeze({
  * had just reported it could not admit the work. The contract calls the bucket
  * terminal and says to submit a new request rather than re-read this one.
  *
+ * `no_output` on a 502 needs an explicit retry decision: the contract calls
+ * for a fresh key unless the response detail says the original key was
+ * released. Surface the typed error so the caller can choose the right key.
+ *
  * The bucket that is deliberately NOT here is `service_unavailable`: it is
  * the one answer whose condition clears on its own, so it stays retryable and
  * a `503` carrying it climbs out through the ordinary backoff below, replayed
@@ -157,6 +161,7 @@ export const TERMINAL_ERROR_TYPES: ReadonlySet<string> = new Set([
   "content_policy_violation",
   "invalid_input",
   "model_not_found",
+  "no_output",
   "not_enabled",
   "queue_timeout",
 ]);

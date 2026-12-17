@@ -504,9 +504,9 @@ export interface RunJsonResult<TData = unknown> {
    * A replay is not charged a second time. It happens on this SDK's own
    * collect loop (a same-key re-send after a `409 concurrency_limit_exceeded`
    * or `504 deadline_exceeded`) and on a caller's own retry under a supplied
-   * `idempotencyKey`. On a replay every disclosure field RESTATES the original
-   * run rather than describing a second one, so a spend tracker must SKIP a
-   * result with `replayed: true` instead of adding its cost up again.
+   * `idempotencyKey`. A recovered replay may carry the original generation's
+   * only reported charge. Deduplicate spend by generation identity so its
+   * reported charge is counted once, including when first observed on a replay.
    *
    * Derived from the header's PRESENCE, exactly as the Python SDK's
    * `RouterRunResult.replayed` is: Router omits the header on a fresh run
