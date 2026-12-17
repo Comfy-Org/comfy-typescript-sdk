@@ -207,7 +207,8 @@ export function extractModelsMethods(source) {
     if (methods.length === 0) {
       fail(`${PYTHON_SOURCE_FILES.models}: \`${className}\` yielded zero public methods.`);
     }
-    result[className] = methods.sort();
+    // Python overload declarations share one public method name.
+    result[className] = [...new Set(methods)].sort();
   }
   return result;
 }

@@ -69,7 +69,7 @@
  */
 
 /**
- * The eight request-level buckets, in the order the error contract lists them.
+ * The ten request-level buckets, in the order the error contract lists them.
  *
  * Two distinctions here are load-bearing rather than cosmetic, because a
  * caller branches on them:
@@ -84,10 +84,8 @@
  *   but this one says a hard spend cap set on the workspace was reached while
  *   the workspace may still hold credits (see {@link BudgetExceeded}).
  *
- * The last one, `byok_credential_rejected`, was added after the transport-level
- * buckets: the contract lists it at the very end of its set, and it keeps its
- * tier here, so each tier reads in the order the contract lists it. It names
- * the caller's own PROVIDER key (see {@link ByokCredentialRejected}).
+ * The contract lists `byok_credential_rejected`, `no_output` and
+ * `persist_outputs_forbidden` after the transport-level buckets.
  */
 export const REQUEST_ERROR_TYPES = [
   "invalid_input",
@@ -98,6 +96,8 @@ export const REQUEST_ERROR_TYPES = [
   "budget_exceeded",
   "model_not_found",
   "byok_credential_rejected",
+  "no_output",
+  "persist_outputs_forbidden",
 ] as const;
 
 /**
@@ -170,8 +170,8 @@ export const TRANSPORT_ERROR_TYPES = [
  * it: the five oldest request-level buckets, then `budget_exceeded`
  * (request-level) and `budget_check_unavailable` (transport-level), which the
  * contract lists together, then `model_not_found`, the transport-level ones,
- * and finally `byok_credential_rejected`, a request-level bucket the contract
- * added after them. That is why this is not
+ * followed by `byok_credential_rejected`, `no_output` and
+ * `persist_outputs_forbidden`. That is why this is not
  * `[...REQUEST_ERROR_TYPES, ...TRANSPORT_ERROR_TYPES]`: each tier keeps its own
  * order, and `router-spec-coverage.test.ts` checks the whole list and each tier
  * against the contract.
@@ -200,12 +200,14 @@ export const ROUTER_ERROR_TYPES = [
   "queue_backlog_full",
   "result_expired",
   "byok_credential_rejected",
+  "no_output",
+  "persist_outputs_forbidden",
 ] as const satisfies readonly (
   | (typeof REQUEST_ERROR_TYPES)[number]
   | (typeof TRANSPORT_ERROR_TYPES)[number]
 )[];
 
-/** One of the twenty-three buckets this release knows about. */
+/** One of the twenty-five buckets this release knows about. */
 export type RouterErrorType = (typeof ROUTER_ERROR_TYPES)[number];
 
 /** `X-Comfy-Error-Type` — the coarse bucket, set on every Router error response. */
@@ -664,6 +666,16 @@ export class ByokCredentialRejected extends RouterError {
   static override readonly errorType = "byok_credential_rejected";
 }
 
+/** A provider completed the request without producing the requested output. */
+export class NoOutput extends RouterError {
+  static override readonly errorType = "no_output";
+}
+
+/** A zero-data-retention workspace cannot persist queued outputs. */
+export class PersistOutputsForbidden extends RouterError {
+  static override readonly errorType = "persist_outputs_forbidden";
+}
+
 // -- transport-level buckets -------------------------------------------------
 
 /**
@@ -909,6 +921,8 @@ const BY_ERROR_TYPE: Record<string, RouterErrorClass> = {
   queue_backlog_full: QueueBacklogFull,
   result_expired: ResultExpired,
   byok_credential_rejected: ByokCredentialRejected,
+  no_output: NoOutput,
+  persist_outputs_forbidden: PersistOutputsForbidden,
 };
 
 /**
