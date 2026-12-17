@@ -50,6 +50,7 @@ export {
   nextPollDelayMs,
   RequestHandle,
   type CostEstimate,
+  type DetachedRequest,
   type QueueUpdate,
   type GetOptions,
   type SubmitOptions,

@@ -107,6 +107,7 @@ import {
   Unauthorized,
 } from "./exceptions.js";
 import {
+  type DetachedRequest,
   handle,
   isWaitEnded,
   type QueueUpdate,
@@ -952,11 +953,14 @@ export interface Models {
    * this one.
    *
    * ```ts
-   * const { data } = await comfy.models.subscribe(
+   * const result = await comfy.models.subscribe(
    *   "bfl/flux-2-pro",
    *   { prompt: "a cat" },
    *   { onQueueUpdate: (u) => console.log(u.status, u.queuePosition), timeoutMs: 300_000 },
    * );
+   * if (result.kind === "detached") {
+   *   console.log("Collect later with request ID:", result.requestId);
+   * }
    * ```
    *
    * `timeoutMs` is a CLIENT-SIDE bound with no server-side meaning — the
@@ -967,9 +971,10 @@ export interface Models {
    * neither the timeout nor an abort fires. Deliberate — it is the caller's
    * own code, the same reason a callback that throws does not cancel the
    * request — but an `async` callback should carry its own bound. When it runs out, or
-   * when `signal` aborts, this makes one best-effort
-   * {@link RequestHandle.cancel} — so a caller who has stopped waiting is not
-   * also still paying for a generation nobody will collect — and then rejects.
+   * when `signal` aborts, the SDK makes one bounded cancellation attempt.
+   * A timeout with an in-flight refusal returns a {@link DetachedRequest}.
+   * The run may continue and bill on completion. A terminal refusal collects
+   * the result. An accepted cancellation or caller abort still rejects.
    *
    * That cancel is only possible ONCE THE SUBMIT HAS RETURNED A HANDLE. This
    * submits before it has anything to cancel, so a deadline that expires
@@ -991,7 +996,7 @@ export interface Models {
     model: string,
     input: Record<string, unknown>,
     options?: SubscribeOptions,
-  ): Promise<RunResult<TData>>;
+  ): Promise<RunResult<TData> | DetachedRequest<TData>>;
 
   /**
    * Rebuild the handle for a request submitted anywhere. Makes NO request.

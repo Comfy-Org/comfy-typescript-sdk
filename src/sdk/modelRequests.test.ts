@@ -1967,6 +1967,42 @@ describe("comfy.models.subscribe", () => {
     }, 30_000);
   }, 30_000);
 
+  it.each(["IN_FLIGHT", "ALREADY_COMPLETED"] as const)(
+    "keeps the original request after a cancellation response of %s",
+    async (status) => {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        let completed = false;
+        const waiting = queueScript({
+          statuses: [IN_PROGRESS],
+          statusHeaders: { "Retry-After": "30" },
+        });
+        const finished = queueScript({ statuses: [DONE] });
+        server.state.respond = (request) => {
+          if (request.method === "PUT" && request.path === CANCEL_PATH) {
+            completed = status === "ALREADY_COMPLETED";
+            return { status: 409, body: { request_id: REQUEST_ID, status } };
+          }
+          return completed ? finished(request) : waiting(request);
+        };
+
+        const outcome = await comfy.models.subscribe(MODEL, {}, { timeoutMs: 1_200 });
+        if (status === "IN_FLIGHT") {
+          expect(outcome.kind).toBe("detached");
+          if (outcome.kind !== "detached") throw new Error("expected a detached request");
+          expect(outcome.requestId).toBe(REQUEST_ID);
+          expect(outcome.handle.model).toBe(MODEL);
+          completed = true;
+          expect((await outcome.handle.get()).data).toEqual(PAYLOAD);
+        } else {
+          expect(outcome).toMatchObject({ kind: "json", data: PAYLOAD });
+        }
+        expect(server.state.requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+      });
+    },
+    30_000,
+  );
+
   it("issues one best-effort cancel on an abort, then re-throws the caller's abort", async () => {
     await withRouterStub(async (server) => {
       useStub(server);
@@ -2010,6 +2046,8 @@ describe("comfy.models.subscribe", () => {
 
       expect(err.code).toBe("request_timeout");
       expect(err.message).not.toContain("cancel exploded");
+      expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
+      expect(err.cause).toMatchObject({ httpStatus: 500 });
       // ONE attempt. A 500 is retryable, so without `retry: false` on the
       // cleanup cancel this would climb the caller's whole retry budget after
       // they had already stopped waiting.

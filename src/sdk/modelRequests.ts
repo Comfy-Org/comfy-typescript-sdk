@@ -1225,7 +1225,7 @@ function decode(response: QueueResponse, accepted: readonly number[]): unknown {
     }
   }
 
-  if (response.status < 200 || response.status >= 300) {
+  if ((response.status < 200 || response.status >= 300) && !accepted.includes(response.status)) {
     throw toRouterError(response.status, response.headers, body);
   }
   if (!parsed) {
@@ -1275,7 +1275,7 @@ function timedOut(requestId: string, timeoutMs: number, update: QueueUpdate | nu
     `model request ${requestId} was not complete after ${String(timeoutMs)}ms ` +
       `(status: ${status}); it is still running — raise timeoutMs, or use ` +
       "comfy.models.handle() to collect it later",
-    { code: "request_timeout", requestId: null },
+    { code: "request_timeout", requestId: null, details: { queuedRequestId: requestId } },
   );
 }
 
@@ -1734,7 +1734,16 @@ export class RequestHandle<TData = unknown> {
   async cancel(
     options: { signal?: AbortSignal; timeoutMs?: number | null; retry?: RetryOptions | false } = {},
   ) {
-    const response = await send({
+    const response = await this.#requestCancel(options);
+    return updateFrom(decode(response, [200, 202, 204]), response, this.requestId, false);
+  }
+
+  #requestCancel(options: {
+    signal?: AbortSignal;
+    timeoutMs?: number | null;
+    retry?: RetryOptions | false;
+  }) {
+    return send({
       method: "PUT",
       url: queueUrl(MODEL_REQUEST_CANCEL_ROUTE_TEMPLATE, this.model, this.requestId, "handle"),
       signal: options.signal,
@@ -1743,30 +1752,46 @@ export class RequestHandle<TData = unknown> {
       what: "cancel",
       envelopeDetails: { queuedRequestId: this.requestId },
     });
-    return updateFrom(decode(response, [200, 202, 204]), response, this.requestId, false);
   }
 
   /**
-   * The cleanup cancel `subscribe` issues after its own timeout or an abort.
+   * Cancel once after a wait has ended and report a recognized refusal.
    *
    * One attempt, no retries, a short bound of its own, and NOT the caller's
    * signal — which is already aborted on the abort path, and would make this
-   * cancel fail before it was sent. Every failure is swallowed: the timeout or
-   * abort is the failure worth reporting, and a masked one sends the caller
-   * looking in the wrong place.
+   * cancel fail before it was sent.
    *
    * @internal
    */
+  async cancelAfterWait(): Promise<"IN_FLIGHT" | "ALREADY_COMPLETED" | undefined> {
+    const response = await this.#requestCancel({ timeoutMs: CANCEL_TIMEOUT_MS, retry: false });
+    if (response.status === 409) {
+      const body = decode(response, [409]);
+      if (typeof body === "object" && body !== null && "status" in body) {
+        if (body.status === "IN_FLIGHT" || body.status === "ALREADY_COMPLETED") {
+          return body.status;
+        }
+      }
+    }
+    decode(response, [200, 202, 204]);
+    return undefined;
+  }
+
+  /** @internal */
   async cancelBestEffort(): Promise<void> {
     try {
-      // `retry: false` is the "one attempt" half and CANCEL_TIMEOUT_MS the
-      // short bound; without the first, a cancel answered 500 would climb the
-      // caller's whole retry budget after they had stopped waiting.
-      await this.cancel({ timeoutMs: CANCEL_TIMEOUT_MS, retry: false, signal: undefined });
+      await this.cancelAfterWait();
     } catch {
-      // Deliberately swallowed — see the doc comment.
+      // The caller is already reporting a failure from the request wait.
     }
   }
+}
+
+export interface DetachedRequest<TData = unknown> {
+  kind: "detached";
+  model: string;
+  requestId: string;
+  handle: RequestHandle<TData>;
 }
 
 // -- the namespace methods ---------------------------------------------------
@@ -1851,7 +1876,7 @@ export async function subscribe<TData = unknown>(
   model: string,
   input: Record<string, unknown>,
   options: SubscribeOptions = {},
-): Promise<RunResult<TData>> {
+): Promise<RunResult<TData> | DetachedRequest<TData>> {
   // Before the submit: a cap this call cannot have should not cost a generation.
   const maxBytes = resolveMaxBytes(options.maxBytes, "models.subscribe");
   const timeoutMs = options.timeoutMs ?? null;
@@ -1884,7 +1909,32 @@ export async function subscribe<TData = unknown>(
       try {
         step = await iterator.next();
       } catch (exc) {
-        if (isWaitEnded(exc, options.signal)) await handle.cancelBestEffort();
+        if (isWaitEnded(exc, options.signal)) {
+          let outcome: Awaited<ReturnType<RequestHandle<TData>["cancelAfterWait"]>>;
+          try {
+            outcome = await handle.cancelAfterWait();
+          } catch (cancelError) {
+            if (exc instanceof ComfyError && exc.code === "request_timeout") {
+              throw new ComfyError(exc.message, {
+                code: exc.code,
+                requestId: exc.requestId,
+                details: { ...exc.details, queuedRequestId: handle.requestId },
+                cause: cancelError,
+              });
+            }
+            throw exc;
+          }
+          if (!options.signal?.aborted && outcome === "IN_FLIGHT") {
+            return { kind: "detached", model, requestId: handle.requestId, handle };
+          }
+          if (!options.signal?.aborted && outcome === "ALREADY_COMPLETED") {
+            return await handle.get({
+              signal: options.signal,
+              timeoutMs: CANCEL_TIMEOUT_MS,
+              maxBytes: options.maxBytes,
+            });
+          }
+        }
         throw exc;
       }
       if (step.done === true) break;
