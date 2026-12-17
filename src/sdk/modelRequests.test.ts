@@ -1482,6 +1482,63 @@ describe("RequestHandle.get", () => {
 });
 
 describe("RequestHandle.cancel", () => {
+  it.each([
+    [422, "IN_FLIGHT", REQUEST_ID, "in_flight"],
+    [409, "ALREADY_COMPLETED", REQUEST_ID.toUpperCase(), "already_completed"],
+    [422, "IN_FLIGHT", "another-request", ""],
+    [409, "ALREADY_COMPLETED", "another-request", ""],
+  ] as const)(
+    "matches cancel refusal %i %s only for its request",
+    async (status, wireStatus, id, errorType) => {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = () => ({ status, body: { request_id: id, status: wireStatus } });
+        await expect(comfy.models.handle(MODEL, REQUEST_ID).cancel()).rejects.toMatchObject({
+          errorType,
+          httpStatus: status,
+        });
+        expect(server.state.requestCount).toBe(1);
+      });
+    },
+  );
+
+  it.each(["in_flight", "already_completed"])(
+    "rejects a reserved refusal name in an unverified error envelope (%s)",
+    async (errorType) => {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        const status = errorType === "in_flight" ? 422 : 409;
+        server.state.respond = () => ({
+          status,
+          errorType,
+          body: {
+            request_id: "another-request",
+            status: errorType.toUpperCase(),
+            error_type: errorType,
+          },
+        });
+        await expect(comfy.models.handle(MODEL, REQUEST_ID).cancel()).rejects.toMatchObject({
+          errorType: "",
+          httpStatus: status,
+        });
+      });
+    },
+  );
+
+  it("does not treat a typed error envelope as a cancellation refusal", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = () => ({
+        status: 422,
+        body: { request_id: REQUEST_ID, status: "IN_FLIGHT", error_type: "invalid_input" },
+      });
+      await expect(comfy.models.handle(MODEL, REQUEST_ID).cancel()).rejects.toMatchObject({
+        errorType: "invalid_input",
+        httpStatus: 422,
+      });
+    });
+  });
+
   it("is sent as PUT to the cancel route", async () => {
     await withRouterStub(async (server) => {
       useStub(server);
@@ -1704,6 +1761,57 @@ describe("RequestHandle on a binary result", () => {
       expect(err.code).toBe("invalid_response");
     });
   });
+
+  it("honors paced 503 on the result GET", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const times: number[] = [];
+      server.state.respond = (request) => {
+        if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+        times.push(Date.now());
+        if (times.length === 1)
+          return {
+            status: 503,
+            headers: { "Retry-After": "1" },
+            errorType: "service_unavailable",
+            body: { detail: "busy" },
+          };
+        return { status: 200, body: PAYLOAD };
+      };
+      await comfy.models
+        .handle(MODEL, REQUEST_ID)
+        .get({ retry: { baseDelayMs: 1 }, timeoutMs: 5000 });
+      expect(times).toHaveLength(2);
+      expect(times[1] - times[0]).toBeGreaterThanOrEqual(900);
+      expect(server.state.requests.every((request) => request.method === "GET")).toBe(true);
+    });
+  });
+
+  it.each([false, { budgetMs: 200 }, { budgetMs: 10 ** 13 }])(
+    "does not retry a paced 503 outside a usable budget (%j)",
+    async (retry) => {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        server.state.respond = (request) => {
+          if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+          return {
+            status: 503,
+            headers: { "Retry-After": "3000000" },
+            errorType: "service_unavailable",
+            body: { detail: "busy" },
+          };
+        };
+        await expect(
+          comfy.models
+            .handle(MODEL, REQUEST_ID)
+            .get({ retry: retry as false | { budgetMs: number } }),
+        ).rejects.toBeInstanceOf(routerErrors.ServiceUnavailable);
+        expect(
+          server.state.requests.filter((request) => request.path === REQUEST_PATH),
+        ).toHaveLength(1);
+      });
+    },
+  );
 
   it("drops the body of a retryable result response instead of reading it", async () => {
     await withRouterStub(async (server) => {

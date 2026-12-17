@@ -4,8 +4,8 @@
  *
  * Router answers every failure with a coarse, machine-readable bucket on the
  * `X-Comfy-Error-Type` response header (and, for the request-level body
- * shape, in `error_type` as well). The bucket set is *closed* at twenty-three
- * values in this release: eight request-level and fifteen transport-level. This
+ * shape, in `error_type` as well). The bucket set is *closed* at twenty-five
+ * values in this release: ten request-level and fifteen transport-level. This
  * module turns that value into a class an integrator can `catch`. The names
  * below are the shared set: the Python SDK spells every one of them
  * identically, so a snippet, a doc page or a forum answer transfers between
@@ -51,7 +51,7 @@
  *   done until a class exists for it here.
  *
  * These classes are namespaced (`routerErrors.*`) rather than exported from
- * the package root because four of the twenty-three names — `Unauthorized`,
+ * the package root because four of the twenty-five names — `Unauthorized`,
  * `Forbidden`, `InsufficientCredits`, `RateLimited` — already exist at the
  * root as workflow-API exceptions descending from `ComfyError`, and here the
  * root class and the `routerErrors.*` class are two unrelated classes. The
@@ -116,7 +116,7 @@ export const REQUEST_ERROR_TYPES = [
  * by the queued `submit`/`handle` surface, the first four by status codes an
  * older bucket already owns and the last by `410`, which no other bucket uses.
  * Counting the request-level `byok_credential_rejected` and `budget_exceeded`
- * too, eight HTTP statuses here carry more than one bucket, and the status alone cannot tell them apart
+ * too, nine HTTP statuses here carry more than one bucket, and the status alone cannot tell them apart
  * — so a caller that branches on status gets the wrong answer for all but the
  * oldest member of each:
  *
@@ -125,9 +125,7 @@ export const REQUEST_ERROR_TYPES = [
  *   the caller supplied for it, so the Comfy credential was fine).
  * - `402` is `insufficient_credits` (the workspace is out of credits) **or**
  *   `budget_exceeded` (a hard spend cap was reached).
- * - `403` is `forbidden` (an entitlement decision about this caller) **or**
- *   `not_enabled` (a state of the Router rollout, nothing to do with the
- *   caller's entitlements).
+ * - `403` is `forbidden`, `not_enabled`, or `persist_outputs_forbidden`.
  * - `404` is `model_not_found` (the `{provider}/{model}` id names nothing)
  *   **or** `request_not_found` (a queued `request_id` that names nothing).
  * - `409` is `concurrency_limit_exceeded` **or** `cancelled` (collecting the
@@ -136,6 +134,7 @@ export const REQUEST_ERROR_TYPES = [
  *   own in-flight calls finishes) **or** `rate_limited` (clears only when a
  *   time window rolls) **or** `queue_backlog_full` (clears as the caller's own
  *   QUEUED requests finish).
+ * - `502` is `provider_error` or `no_output`.
  * - `503` is `service_unavailable` (a dependency of Router's is down) **or**
  *   `budget_check_unavailable` (the spend cap could not be checked). Both
  *   clear on their own and both are retried.

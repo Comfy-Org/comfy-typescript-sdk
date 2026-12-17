@@ -240,13 +240,9 @@ const INTENTIONAL_ASYMMETRIES: readonly Asymmetry[] = [
   {
     id: "cancel-refusal-classes-not-modelled-here-yet",
     why:
-      "`AlreadyCompleted` and `CancelRefused` are how the Python SDK types a cancel the server " +
-      "refuses — a request that had already finished, or one the route declined — and this SDK " +
-      "has neither class, at the root or in `routerErrors`. `RequestHandle.cancel` exists here " +
-      "and its refusals surface untyped, so a caller cannot tell 'already done' from 'refused' " +
-      "without reading a status. That is a genuine LAG, recorded rather than filtered so it " +
-      "stays visible: the follow-up is to add both classes and delete this entry, which the rot " +
-      "guard below forces the moment either one lands.",
+      "Python exports specific classes for cancellation refusals. TypeScript exposes verified " +
+      "refusals as a `RouterError` with the matching `errorType`. Remove each entry " +
+      "when the corresponding public TypeScript error class lands.",
     exportedErrorClassesBehindPython: ["AlreadyCompleted", "CancelRefused"],
   },
   {
