@@ -108,6 +108,7 @@ import {
 } from "./exceptions.js";
 import {
   type DetachedRequest,
+  type DetachingSubscribeOptions,
   handle,
   isWaitEnded,
   type QueueUpdate,
@@ -972,9 +973,10 @@ export interface Models {
    * own code, the same reason a callback that throws does not cancel the
    * request — but an `async` callback should carry its own bound. When it runs out, or
    * when `signal` aborts, the SDK makes one bounded cancellation attempt.
-   * A timeout with an in-flight refusal returns a {@link DetachedRequest}.
-   * The run may continue and bill on completion. A terminal refusal collects
-   * the result. An accepted cancellation or caller abort still rejects.
+   * Set `detachOnTimeout: true` to receive a {@link DetachedRequest} when
+   * Router refuses cancellation after dispatch. The run may continue and
+   * bill on completion. By default the timeout includes the original ID in
+   * `details.queuedRequestId`. A terminal refusal collects the result.
    *
    * That cancel is only possible ONCE THE SUBMIT HAS RETURNED A HANDLE. This
    * submits before it has anything to cancel, so a deadline that expires
@@ -996,6 +998,11 @@ export interface Models {
     model: string,
     input: Record<string, unknown>,
     options?: SubscribeOptions,
+  ): Promise<RunResult<TData>>;
+  subscribe<TData = unknown>(
+    model: string,
+    input: Record<string, unknown>,
+    options: DetachingSubscribeOptions,
   ): Promise<RunResult<TData> | DetachedRequest<TData>>;
 
   /**

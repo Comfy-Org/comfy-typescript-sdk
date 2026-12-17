@@ -29,6 +29,8 @@ import {
   CREDENTIALS_ENV_VAR,
   DEFAULT_MAX_RESPONSE_BYTES,
   MissingCredentials,
+  type RunResult,
+  type SubscribeOptions,
 } from "./index.js";
 import * as routerErrors from "./routerErrors.js";
 
@@ -1986,7 +1988,14 @@ describe("comfy.models.subscribe", () => {
           return completed ? finished(request) : waiting(request);
         };
 
-        const outcome = await comfy.models.subscribe(MODEL, {}, { timeoutMs: 1_200 });
+        const outcome = await comfy.models.subscribe(
+          MODEL,
+          {},
+          {
+            timeoutMs: 1_200,
+            detachOnTimeout: true,
+          },
+        );
         if (status === "IN_FLIGHT") {
           expect(outcome.kind).toBe("detached");
           if (outcome.kind !== "detached") throw new Error("expected a detached request");
@@ -2002,6 +2011,29 @@ describe("comfy.models.subscribe", () => {
     },
     30_000,
   );
+
+  it("keeps the original request ID in the default timeout", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const waiting = queueScript({
+        statuses: [IN_PROGRESS],
+        statusHeaders: { "Retry-After": "30" },
+      });
+      server.state.respond = (request) => {
+        if (request.method === "PUT" && request.path === CANCEL_PATH) {
+          return { status: 409, body: { request_id: REQUEST_ID, status: "IN_FLIGHT" } };
+        }
+        return waiting(request);
+      };
+
+      const options: SubscribeOptions = { timeoutMs: 1_200 };
+      const result: Promise<RunResult> = comfy.models.subscribe(MODEL, {}, options);
+      await expect(result).rejects.toMatchObject({
+        code: "request_timeout",
+        details: { queuedRequestId: REQUEST_ID },
+      });
+    });
+  });
 
   it.each([
     { status: "IN_FLIGHT" },

@@ -504,16 +504,13 @@ export interface SubscribeOptions extends SubmitOptions {
    * every poll, retry and pause, and the result fetch. `null` (the default)
    * waits until the server says the request is done.
    *
-   * When it runs out, `subscribe` makes ONE best-effort
-   * {@link RequestHandle.cancel} — so a caller who has stopped waiting is not
-   * also still paying for a generation nobody will collect — and then rejects
-   * with the timeout. Best-effort is literal: a cancel that itself fails is
-   * swallowed, because the timeout is the failure worth reporting and a masked
-   * one sends the caller looking in the wrong place. An abort via `signal` does
-   * the same. Use {@link Models.submit} when the request should outlive the
-   * caller's patience.
+   * When the wait expires, the SDK makes one bounded cancellation attempt.
+   * The default timeout exposes the original ID in `details.queuedRequestId`.
+   * Set `detachOnTimeout: true` to receive its handle when Router refuses
+   * cancellation after dispatch. Cancelling the calling task still rejects.
    */
   timeoutMs?: number | null;
+  detachOnTimeout?: false;
   /**
    * Largest result body the collecting fetch will buffer, in bytes. Omit for
    * `DEFAULT_MAX_RESPONSE_BYTES` (64 MiB); pass `null` to disable the
@@ -531,6 +528,11 @@ export interface SubscribeOptions extends SubmitOptions {
    */
   maxBytes?: number | null;
 }
+
+/** Options for collecting a detached handle after a refused cancellation. */
+export type DetachingSubscribeOptions = Omit<SubscribeOptions, "detachOnTimeout"> & {
+  detachOnTimeout: boolean;
+};
 
 // -- wire reading ------------------------------------------------------------
 
@@ -1880,10 +1882,20 @@ export async function submit<TData = unknown>(
  *
  * See {@link Models.subscribe} in `./models.ts` for the documented surface.
  */
+export function subscribe<TData = unknown>(
+  model: string,
+  input: Record<string, unknown>,
+  options?: SubscribeOptions,
+): Promise<RunResult<TData>>;
+export function subscribe<TData = unknown>(
+  model: string,
+  input: Record<string, unknown>,
+  options: DetachingSubscribeOptions,
+): Promise<RunResult<TData> | DetachedRequest<TData>>;
 export async function subscribe<TData = unknown>(
   model: string,
   input: Record<string, unknown>,
-  options: SubscribeOptions = {},
+  options: SubscribeOptions | DetachingSubscribeOptions = {},
 ): Promise<RunResult<TData> | DetachedRequest<TData>> {
   // Before the submit: a cap this call cannot have should not cost a generation.
   const maxBytes = resolveMaxBytes(options.maxBytes, "models.subscribe");
@@ -1932,7 +1944,7 @@ export async function subscribe<TData = unknown>(
             }
             throw exc;
           }
-          if (!options.signal?.aborted && outcome === "IN_FLIGHT") {
+          if (options.detachOnTimeout && !options.signal?.aborted && outcome === "IN_FLIGHT") {
             return { kind: "detached", model, requestId: handle.requestId, handle };
           }
           if (!options.signal?.aborted && outcome === "ALREADY_COMPLETED") {
