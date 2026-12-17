@@ -2020,7 +2020,7 @@ describe("comfy.models.subscribe", () => {
     30_000,
   );
 
-  it.each(["disconnect", "http_refusal"] as const)(
+  it.each(["disconnect", "http_refusal", "empty_status", "invalid_status_json"] as const)(
     "keeps the request ID when terminal recovery sees %s",
     async (failure) => {
       await withRouterStub(async (server) => {
@@ -2040,18 +2040,25 @@ describe("comfy.models.subscribe", () => {
           if (request.method === "GET" && request.path === REQUEST_PATH) {
             return { status: 503, body: { error_type: "service_unavailable" } };
           }
+          if (completed && request.method === "GET" && request.path === STATUS_PATH) {
+            if (failure === "empty_status") return { status: 200, body: {} };
+            if (failure === "invalid_status_json") return { status: 200, body: "not json" };
+          }
           return completed ? finished(request) : waiting(request);
         };
 
+        const causes = {
+          disconnect: expect.any(TypeError),
+          http_refusal: expect.any(routerErrors.ServiceUnavailable),
+          empty_status: { code: "invalid_response" },
+          invalid_status_json: { code: "invalid_response" },
+        };
         await expect(
           comfy.models.subscribe(MODEL, {}, { timeoutMs: 1_200, retry: false }),
         ).rejects.toMatchObject({
           code: "request_timeout",
           details: { queuedRequestId: REQUEST_ID },
-          cause:
-            failure === "disconnect"
-              ? expect.any(TypeError)
-              : expect.any(routerErrors.ServiceUnavailable),
+          cause: causes[failure],
         });
         expect(server.state.requests.filter((r) => r.method === "PUT")).toHaveLength(1);
       });
