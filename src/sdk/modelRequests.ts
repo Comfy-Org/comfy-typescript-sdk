@@ -1985,8 +1985,9 @@ export async function subscribe<TData = unknown>(
               if (
                 callbackFailed ||
                 options.signal?.aborted ||
-                recoveryError instanceof ComfyError ||
-                recoveryError instanceof RouterError ||
+                (recoveryError instanceof ComfyError &&
+                  recoveryError.details?.queuedRequestId === handle.requestId) ||
+                (recoveryError instanceof RouterError && recoveryError.httpStatus === null) ||
                 !(exc instanceof ComfyError) ||
                 exc.code !== "request_timeout"
               ) {

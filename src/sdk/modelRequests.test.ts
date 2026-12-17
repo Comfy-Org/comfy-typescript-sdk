@@ -2020,31 +2020,43 @@ describe("comfy.models.subscribe", () => {
     30_000,
   );
 
-  it("keeps the request ID when terminal recovery loses its connection", async () => {
-    await withRouterStub(async (server) => {
-      useStub(server);
-      const waiting = queueScript({
-        statuses: [IN_PROGRESS],
-        statusHeaders: { "Retry-After": "30" },
-      });
-      server.state.respond = (request) => {
-        if (request.method === "PUT" && request.path === CANCEL_PATH) {
-          server.state.resetTimes = 1;
-          return { status: 409, body: { request_id: REQUEST_ID, status: "ALREADY_COMPLETED" } };
-        }
-        return waiting(request);
-      };
+  it.each(["disconnect", "http_refusal"] as const)(
+    "keeps the request ID when terminal recovery sees %s",
+    async (failure) => {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        let completed = false;
+        const waiting = queueScript({
+          statuses: [IN_PROGRESS],
+          statusHeaders: { "Retry-After": "30" },
+        });
+        const finished = queueScript({ statuses: [DONE] });
+        server.state.respond = (request) => {
+          if (request.method === "PUT" && request.path === CANCEL_PATH) {
+            completed = true;
+            if (failure === "disconnect") server.state.resetTimes = 1;
+            return { status: 409, body: { request_id: REQUEST_ID, status: "ALREADY_COMPLETED" } };
+          }
+          if (request.method === "GET" && request.path === REQUEST_PATH) {
+            return { status: 503, body: { error_type: "service_unavailable" } };
+          }
+          return completed ? finished(request) : waiting(request);
+        };
 
-      await expect(
-        comfy.models.subscribe(MODEL, {}, { timeoutMs: 1_200, retry: false }),
-      ).rejects.toMatchObject({
-        code: "request_timeout",
-        details: { queuedRequestId: REQUEST_ID },
-        cause: expect.any(TypeError),
+        await expect(
+          comfy.models.subscribe(MODEL, {}, { timeoutMs: 1_200, retry: false }),
+        ).rejects.toMatchObject({
+          code: "request_timeout",
+          details: { queuedRequestId: REQUEST_ID },
+          cause:
+            failure === "disconnect"
+              ? expect.any(TypeError)
+              : expect.any(routerErrors.ServiceUnavailable),
+        });
+        expect(server.state.requests.filter((r) => r.method === "PUT")).toHaveLength(1);
       });
-      expect(server.state.requests.filter((r) => r.method === "PUT")).toHaveLength(1);
-    });
-  });
+    },
+  );
 
   it("keeps the original request ID in the default timeout", async () => {
     await withRouterStub(async (server) => {
