@@ -20,6 +20,8 @@ import {
   InternalError,
   InvalidInput,
   ModelNotFound,
+  NoOutput,
+  PersistOutputsForbidden,
   NotEnabled,
   ProviderError,
   ProviderTimeout,
@@ -69,6 +71,8 @@ const CLASSES: Array<[RouterErrorType, typeof RouterError]> = [
   ["queue_backlog_full", QueueBacklogFull],
   ["result_expired", ResultExpired],
   ["byok_credential_rejected", ByokCredentialRejected],
+  ["no_output", NoOutput],
+  ["persist_outputs_forbidden", PersistOutputsForbidden],
 ];
 
 /**
@@ -92,10 +96,10 @@ async function raise(response: Response): Promise<never> {
 }
 
 describe("the closed error-type set", () => {
-  it("is the eight request-level buckets plus the fifteen transport-level ones", () => {
-    expect(REQUEST_ERROR_TYPES).toHaveLength(8);
+  it("is the ten request-level buckets plus the fifteen transport-level ones", () => {
+    expect(REQUEST_ERROR_TYPES).toHaveLength(10);
     expect(TRANSPORT_ERROR_TYPES).toHaveLength(15);
-    expect(new Set(ROUTER_ERROR_TYPES).size).toBe(23);
+    expect(new Set(ROUTER_ERROR_TYPES).size).toBe(25);
     // The whole set is the two tiers and nothing else, and each tier keeps its
     // own order inside it. It is not `[...REQUEST, ...TRANSPORT]`: the contract
     // lists the transport-level `budget_check_unavailable` among the

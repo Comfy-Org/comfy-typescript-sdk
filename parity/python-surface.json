@@ -55,7 +55,9 @@
     "RequestNotFound",
     "QueueBacklogFull",
     "ResultExpired",
-    "ByokCredentialRejected"
+    "ByokCredentialRejected",
+    "NoOutput",
+    "PersistOutputsForbidden"
   ],
   "routerErrorTypes": {
     "RouterError": "",
@@ -81,7 +83,9 @@
     "RequestNotFound": "request_not_found",
     "QueueBacklogFull": "queue_backlog_full",
     "ResultExpired": "result_expired",
-    "ByokCredentialRejected": "byok_credential_rejected"
+    "ByokCredentialRejected": "byok_credential_rejected",
+    "NoOutput": "no_output",
+    "PersistOutputsForbidden": "persist_outputs_forbidden"
   },
   "routerErrorTypeOrder": [
     "invalid_input",
@@ -106,7 +110,9 @@
     "request_not_found",
     "queue_backlog_full",
     "result_expired",
-    "byok_credential_rejected"
+    "byok_credential_rejected",
+    "no_output",
+    "persist_outputs_forbidden"
   ],
   "routerErrorTypeByStatus": {
     "401": "unauthorized",

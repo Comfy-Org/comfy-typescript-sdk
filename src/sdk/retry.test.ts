@@ -80,6 +80,8 @@ describe("isRetryableStatus", () => {
     expect(isRetryableStatus(503, "content_policy_violation")).toBe(false);
     expect(isRetryableStatus(500, "invalid_input")).toBe(false);
     expect(isRetryableStatus(500, "model_not_found")).toBe(false);
+    expect(isRetryableStatus(502, "no_output")).toBe(false);
+    expect(isRetryableStatus(502, "provider_error")).toBe(true);
     // The rollout gate is a verdict too: nothing about the request is wrong,
     // and nothing a replay does turns the flag on.
     expect(isRetryableStatus(503, "not_enabled")).toBe(false);

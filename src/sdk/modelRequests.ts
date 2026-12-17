@@ -58,7 +58,7 @@
  * completion. `models.run` keeps its own mapping unchanged; see `./models.ts`.
  */
 
-import { clampTimerMs, withInactivityLimits } from "../low/dispatcher.js";
+import { clampTimerMs, MAX_TIMER_MS, withInactivityLimits } from "../low/dispatcher.js";
 import { buildUserAgent } from "../low/index.js";
 import { abortableSleep } from "./abortable-sleep.js";
 import { backoffSchedule, newIdempotencyKey } from "./core.js";
@@ -87,6 +87,7 @@ import {
 import {
   ERROR_TYPE_HEADER,
   errorFromCompletion,
+  parseRetryAfter,
   REQUEST_ID_HEADER,
   RouterError,
   toRouterError,
@@ -1064,7 +1065,24 @@ async function send(call: QueueCall): Promise<QueueResponse> {
       // `null` and falls through to raise the failure the server actually
       // gave, rather than a synthetic "retries exhausted".
       if (isRetryableStatus(response.status, response.headers.get(ERROR_TYPE_HEADER))) {
-        repeatAfterMs = nextAttemptDelayMs(attempt, retry, clock());
+        const pace =
+          call.what === "result" && response.status === 503
+            ? parseRetryAfter(response.headers)
+            : null;
+        if (pace !== null && pace > 0) {
+          const delay = pace * 1000;
+          const now = clock();
+          if (
+            retry.budgetMs > 0 &&
+            delay <= MAX_TIMER_MS &&
+            now.elapsedMs + delay < retry.budgetMs &&
+            (now.remainingMs === null || delay < now.remainingMs)
+          ) {
+            repeatAfterMs = delay;
+          }
+        } else {
+          repeatAfterMs = nextAttemptDelayMs(attempt, retry, clock());
+        }
       }
       // Inside the same `try` as the fetch on purpose: the deadline covers
       // body consumption too, so a signal that fires while the body is still
@@ -1254,6 +1272,60 @@ function decode(response: QueueResponse, accepted: readonly number[]): unknown {
     );
   }
   return body;
+}
+
+/** Match a cancellation refusal to the request it is about. */
+function cancelRefusal(
+  response: QueueResponse,
+  requestId: string,
+): "IN_FLIGHT" | "ALREADY_COMPLETED" | undefined {
+  const status =
+    response.status === 409
+      ? "ALREADY_COMPLETED"
+      : response.status === 422
+        ? "IN_FLIGHT"
+        : undefined;
+  if (!status || response.headers.has(ERROR_TYPE_HEADER)) return undefined;
+  let body: unknown;
+  try {
+    body = JSON.parse(response.text);
+  } catch {
+    return undefined;
+  }
+  if (
+    !isRecord(body) ||
+    typeof body.request_id !== "string" ||
+    body.status !== status ||
+    "error" in body ||
+    "error_type" in body
+  )
+    return undefined;
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (
+    body.request_id === requestId ||
+    (uuid.test(requestId) && body.request_id.toLowerCase() === requestId.toLowerCase())
+  ) {
+    return status;
+  }
+  return undefined;
+}
+
+/** Decode a cancel acceptance; the reserved refusal values require verification. */
+function decodeCancelResponse(response: QueueResponse): unknown {
+  try {
+    return decode(response, [200, 202, 204]);
+  } catch (error) {
+    if (
+      error instanceof RouterError &&
+      (error.errorType === "in_flight" || error.errorType === "already_completed")
+    ) {
+      throw new RouterError(`HTTP ${response.status}: unverified cancellation response`, {
+        httpStatus: response.status,
+        requestId: response.headers.get(REQUEST_ID_HEADER),
+      });
+    }
+    throw error;
+  }
 }
 
 function queueUrl(
@@ -1747,7 +1819,15 @@ export class RequestHandle<TData = unknown> {
     options: { signal?: AbortSignal; timeoutMs?: number | null; retry?: RetryOptions | false } = {},
   ) {
     const response = await this.#requestCancel(options);
-    return updateFrom(decode(response, [200, 202, 204]), response, this.requestId, false);
+    const refusal = cancelRefusal(response, this.requestId);
+    if (refusal) {
+      throw new RouterError(`HTTP ${response.status}: ${refusal}`, {
+        errorType: refusal.toLowerCase(),
+        httpStatus: response.status,
+        requestId: response.headers.get(REQUEST_ID_HEADER),
+      });
+    }
+    return updateFrom(decodeCancelResponse(response), response, this.requestId, false);
   }
 
   #requestCancel(options: {
@@ -1777,29 +1857,9 @@ export class RequestHandle<TData = unknown> {
    */
   async cancelAfterWait(): Promise<"IN_FLIGHT" | "ALREADY_COMPLETED" | undefined> {
     const response = await this.#requestCancel({ timeoutMs: CANCEL_TIMEOUT_MS, retry: false });
-    const status =
-      response.status === 409
-        ? "ALREADY_COMPLETED"
-        : response.status === 422
-          ? "IN_FLIGHT"
-          : undefined;
-    if (status) {
-      const body = decode(response, [response.status]);
-      if (
-        typeof body === "object" &&
-        body !== null &&
-        "request_id" in body &&
-        body.request_id === this.requestId &&
-        "status" in body &&
-        body.status === status &&
-        !("error" in body) &&
-        !("error_type" in body) &&
-        !response.headers.has("X-Comfy-Error-Type")
-      ) {
-        return status;
-      }
-    }
-    decode(response, [200, 202, 204]);
+    const refusal = cancelRefusal(response, this.requestId);
+    if (refusal) return refusal;
+    decodeCancelResponse(response);
     return undefined;
   }
 
