@@ -1776,20 +1776,26 @@ export class RequestHandle<TData = unknown> {
    */
   async cancelAfterWait(): Promise<"IN_FLIGHT" | "ALREADY_COMPLETED" | undefined> {
     const response = await this.#requestCancel({ timeoutMs: CANCEL_TIMEOUT_MS, retry: false });
-    if (response.status === 409) {
-      const body = decode(response, [409]);
+    const status =
+      response.status === 409
+        ? "ALREADY_COMPLETED"
+        : response.status === 422
+          ? "IN_FLIGHT"
+          : undefined;
+    if (status) {
+      const body = decode(response, [response.status]);
       if (
         typeof body === "object" &&
         body !== null &&
         "request_id" in body &&
         body.request_id === this.requestId &&
         "status" in body &&
-        (body.status === "IN_FLIGHT" || body.status === "ALREADY_COMPLETED") &&
+        body.status === status &&
         !("error" in body) &&
         !("error_type" in body) &&
         !response.headers.has("X-Comfy-Error-Type")
       ) {
-        return body.status;
+        return status;
       }
     }
     decode(response, [200, 202, 204]);

@@ -1984,7 +1984,10 @@ describe("comfy.models.subscribe", () => {
         server.state.respond = (request) => {
           if (request.method === "PUT" && request.path === CANCEL_PATH) {
             completed = status === "ALREADY_COMPLETED";
-            return { status: 409, body: { request_id: REQUEST_ID, status } };
+            return {
+              status: status === "IN_FLIGHT" ? 422 : 409,
+              body: { request_id: REQUEST_ID, status },
+            };
           }
           return completed ? finished(request) : waiting(request);
         };
@@ -2026,7 +2029,7 @@ describe("comfy.models.subscribe", () => {
       });
       server.state.respond = (request) => {
         if (request.method === "PUT" && request.path === CANCEL_PATH) {
-          return { status: 409, body: { request_id: REQUEST_ID, status: "IN_FLIGHT" } };
+          return { status: 422, body: { request_id: REQUEST_ID, status: "IN_FLIGHT" } };
         }
         return waiting(request);
       };
@@ -2042,6 +2045,7 @@ describe("comfy.models.subscribe", () => {
 
   it.each([
     { status: "IN_FLIGHT" },
+    { request_id: REQUEST_ID, status: "IN_FLIGHT" },
     { request_id: "another-request", status: "ALREADY_COMPLETED" },
     { request_id: REQUEST_ID, status: "IN_FLIGHT", error: { code: "in_flight" } },
   ])("preserves the timeout for an unverified cancellation response", async (body) => {
