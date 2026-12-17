@@ -1071,6 +1071,7 @@ async function send(call: QueueCall): Promise<QueueResponse> {
           const delay = pace * 1000;
           const now = clock();
           if (
+            retry.budgetMs > 0 &&
             delay <= MAX_TIMER_MS &&
             now.elapsedMs + delay < retry.budgetMs &&
             (now.remainingMs === null || delay < now.remainingMs)

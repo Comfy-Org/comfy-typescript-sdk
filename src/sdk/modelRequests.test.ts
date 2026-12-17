@@ -1813,6 +1813,36 @@ describe("RequestHandle on a binary result", () => {
     },
   );
 
+  it("keeps retries disabled for paced 503 when the wall clock moves backward", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const realNow = Date.now.bind(Date);
+      let offset = 0;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+      let resultCalls = 0;
+      try {
+        server.state.respond = (request) => {
+          if (request.path === STATUS_PATH) return { status: 200, body: DONE };
+          resultCalls += 1;
+          if (resultCalls > 1) return { status: 200, body: PAYLOAD };
+          offset = -2000;
+          return {
+            status: 503,
+            headers: { "Retry-After": "1" },
+            errorType: "service_unavailable",
+            body: { detail: "busy" },
+          };
+        };
+        await expect(
+          comfy.models.handle(MODEL, REQUEST_ID).get({ retry: false }),
+        ).rejects.toBeInstanceOf(routerErrors.ServiceUnavailable);
+        expect(resultCalls).toBe(1);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  });
+
   it("drops the body of a retryable result response instead of reading it", async () => {
     await withRouterStub(async (server) => {
       useStub(server);
