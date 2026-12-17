@@ -2003,6 +2003,32 @@ describe("comfy.models.subscribe", () => {
     30_000,
   );
 
+  it.each([
+    { status: "IN_FLIGHT" },
+    { request_id: "another-request", status: "ALREADY_COMPLETED" },
+    { request_id: REQUEST_ID, status: "IN_FLIGHT", error: { code: "in_flight" } },
+  ])("preserves the timeout for an unverified cancellation response", async (body) => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const waiting = queueScript({
+        statuses: [IN_PROGRESS],
+        statusHeaders: { "Retry-After": "30" },
+      });
+      server.state.respond = (request) => {
+        if (request.method === "PUT" && request.path === CANCEL_PATH) {
+          return { status: 409, body };
+        }
+        return waiting(request);
+      };
+
+      await expect(comfy.models.subscribe(MODEL, {}, { timeoutMs: 1_200 })).rejects.toMatchObject({
+        code: "request_timeout",
+        details: { queuedRequestId: REQUEST_ID },
+        cause: expect.objectContaining({ httpStatus: 409 }),
+      });
+    });
+  });
+
   it("issues one best-effort cancel on an abort, then re-throws the caller's abort", async () => {
     await withRouterStub(async (server) => {
       useStub(server);

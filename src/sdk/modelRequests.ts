@@ -1767,10 +1767,18 @@ export class RequestHandle<TData = unknown> {
     const response = await this.#requestCancel({ timeoutMs: CANCEL_TIMEOUT_MS, retry: false });
     if (response.status === 409) {
       const body = decode(response, [409]);
-      if (typeof body === "object" && body !== null && "status" in body) {
-        if (body.status === "IN_FLIGHT" || body.status === "ALREADY_COMPLETED") {
-          return body.status;
-        }
+      if (
+        typeof body === "object" &&
+        body !== null &&
+        "request_id" in body &&
+        body.request_id === this.requestId &&
+        "status" in body &&
+        (body.status === "IN_FLIGHT" || body.status === "ALREADY_COMPLETED") &&
+        !("error" in body) &&
+        !("error_type" in body) &&
+        !response.headers.has("X-Comfy-Error-Type")
+      ) {
+        return body.status;
       }
     }
     decode(response, [200, 202, 204]);
