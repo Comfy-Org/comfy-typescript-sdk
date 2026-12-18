@@ -11,11 +11,21 @@ remain the authoritative record for those versions.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
 ### Added
 
 - `models.subscribe` accepts `detachOnTimeout: true` to return the original
   request handle if Router refuses cancellation after dispatch. The default
   timeout includes the original request ID for later collection.
+- Typed Router errors `NoOutput` and `PersistOutputsForbidden`.
+
+### Fixed
+
+- Preserve typed in-flight and already-completed cancellation refusals, and
+  honor `Retry-After` on eligible result reads.
+- Surface `no_output` without automatic retries so callers can choose the
+  appropriate retry key.
 
 ## [0.7.0] - 2026-12-10
 
@@ -898,7 +908,8 @@ First public release of the Comfy API v2 TypeScript SDK (`@comfyorg/sdk`).
   Cloud, and serverless: upload and dedup inputs, submit a workflow, follow it
   (poll or SSE), and download outputs. Requires Node >= 22.
 
-[Unreleased]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.4.0...v0.5.0
