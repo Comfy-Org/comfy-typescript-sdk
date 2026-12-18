@@ -243,7 +243,7 @@ const INTENTIONAL_ASYMMETRIES: readonly Asymmetry[] = [
       "Python exports specific classes for cancellation refusals. TypeScript exposes verified " +
       "refusals as a `RouterError` with the matching `errorType`. Remove each entry " +
       "when the corresponding public TypeScript error class lands.",
-    exportedErrorClassesBehindPython: ["AlreadyCompleted", "CancelRefused"],
+    exportedErrorClassesBehindPython: ["AlreadyCompleted", "CancelRefused", "InFlight"],
   },
   {
     id: "realtime-sessions-land-first-in-typescript",

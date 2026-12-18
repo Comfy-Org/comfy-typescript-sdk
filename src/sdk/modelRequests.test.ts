@@ -29,6 +29,9 @@ import {
   CREDENTIALS_ENV_VAR,
   DEFAULT_MAX_RESPONSE_BYTES,
   MissingCredentials,
+  type RunResult,
+  type QueueUpdate,
+  type SubscribeOptions,
 } from "./index.js";
 import * as routerErrors from "./routerErrors.js";
 
@@ -2105,6 +2108,270 @@ describe("comfy.models.subscribe", () => {
     }, 30_000);
   }, 30_000);
 
+  it.each(["IN_FLIGHT", "ALREADY_COMPLETED", "COMPLETED"] as const)(
+    "keeps the original request after a cancellation response of %s",
+    async (status) => {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        let completed = false;
+        const updates: string[] = [];
+        const waiting = queueScript({
+          statuses: [IN_PROGRESS],
+          statusHeaders: { "Retry-After": "30" },
+        });
+        const finished = queueScript({ statuses: [DONE] });
+        server.state.respond = (request) => {
+          if (request.method === "PUT" && request.path === CANCEL_PATH) {
+            completed = status !== "IN_FLIGHT";
+            return {
+              status: status === "IN_FLIGHT" ? 422 : status === "COMPLETED" ? 200 : 409,
+              body: { request_id: REQUEST_ID, status },
+            };
+          }
+          return completed ? finished(request) : waiting(request);
+        };
+
+        const outcome = await comfy.models.subscribe(
+          MODEL,
+          {},
+          {
+            timeoutMs: 1_200,
+            detachOnTimeout: true,
+            onQueueUpdate: (update) => {
+              updates.push(update.status);
+            },
+          },
+        );
+        if (status === "IN_FLIGHT") {
+          expect(outcome.kind).toBe("detached");
+          if (outcome.kind !== "detached") throw new Error("expected a detached request");
+          expect(outcome.requestId).toBe(REQUEST_ID);
+          expect(outcome.handle.model).toBe(MODEL);
+          completed = true;
+          expect((await outcome.handle.get()).data).toEqual(PAYLOAD);
+        } else {
+          expect(outcome).toMatchObject({ kind: "json", data: PAYLOAD });
+          expect(updates.at(-1)).toBe("COMPLETED");
+        }
+        expect(server.state.requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+      });
+    },
+    30_000,
+  );
+
+  it.each([
+    "disconnect",
+    "http_refusal",
+    "empty_status",
+    "invalid_status_json",
+    "wrong_request",
+    "failed_terminal",
+  ] as const)("keeps the detached handle when terminal recovery sees %s", async (failure) => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      let completed = false;
+      const waiting = queueScript({
+        statuses: [IN_PROGRESS],
+        statusHeaders: { "Retry-After": "30" },
+      });
+      const finished = queueScript({ statuses: [DONE] });
+      server.state.respond = (request) => {
+        if (request.method === "PUT" && request.path === CANCEL_PATH) {
+          completed = true;
+          if (failure === "disconnect") server.state.resetTimes = 1;
+          return { status: 409, body: { request_id: REQUEST_ID, status: "ALREADY_COMPLETED" } };
+        }
+        if (request.method === "GET" && request.path === REQUEST_PATH) {
+          return { status: 503, body: { error_type: "service_unavailable" } };
+        }
+        if (completed && request.method === "GET" && request.path === STATUS_PATH) {
+          if (failure === "empty_status") return { status: 200, body: {} };
+          if (failure === "invalid_status_json") return { status: 200, body: "not json" };
+          if (failure === "wrong_request")
+            return { status: 200, body: { request_id: "another-request", status: "COMPLETED" } };
+          if (failure === "failed_terminal")
+            return { status: 200, body: { ...DONE, error_type: "provider_error" } };
+        }
+        return completed ? finished(request) : waiting(request);
+      };
+
+      const updates: QueueUpdate[] = [];
+      const outcome = await comfy.models.subscribe(
+        MODEL,
+        {},
+        {
+          timeoutMs: 1_200,
+          retry: false,
+          detachOnTimeout: true,
+          onQueueUpdate: (update) => {
+            updates.push(update);
+          },
+        },
+      );
+      expect(outcome).toMatchObject({ kind: "detached", requestId: REQUEST_ID });
+      if (outcome.kind !== "detached") throw new Error("expected a detached handle");
+      expect(outcome.handle.requestId).toBe(REQUEST_ID);
+      expect(
+        server.state.requests.filter((r) => r.method === "GET" && r.path === REQUEST_PATH),
+      ).toHaveLength(failure === "http_refusal" ? 1 : 0);
+      if (failure === "failed_terminal") expect(updates.at(-1)?.errorType).toBe("provider_error");
+      expect(server.state.requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+    });
+  });
+
+  it.each([202, 200])(
+    "does not treat an unverified %s cancellation as terminal success",
+    async (status) => {
+      await withRouterStub(async (server) => {
+        useStub(server);
+        const waiting = queueScript({
+          statuses: [IN_PROGRESS],
+          statusHeaders: { "Retry-After": "30" },
+        });
+        server.state.respond = (request) => {
+          if (request.method === "PUT" && request.path === CANCEL_PATH)
+            return {
+              status,
+              body: {
+                request_id: REQUEST_ID,
+                status: "COMPLETED",
+                ...(status === 200 ? { error_type: "provider_error" } : {}),
+              },
+            };
+          return waiting(request);
+        };
+        await expect(
+          comfy.models.subscribe(MODEL, {}, { timeoutMs: 1200, detachOnTimeout: true }),
+        ).rejects.toMatchObject({
+          code: "request_timeout",
+          details: { queuedRequestId: REQUEST_ID },
+        });
+        expect(
+          server.state.requests.filter((r) => r.method === "GET" && r.path === REQUEST_PATH),
+        ).toHaveLength(0);
+      });
+    },
+  );
+
+  it("propagates abort during the verified failed-terminal callback", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const controller = new AbortController();
+      const reason = new Error("stop waiting");
+      let completed = false;
+      const waiting = queueScript({
+        statuses: [IN_PROGRESS],
+        statusHeaders: { "Retry-After": "30" },
+      });
+      const finished = queueScript({ statuses: [{ ...DONE, error_type: "provider_error" }] });
+      server.state.respond = (request) => {
+        if (request.method === "PUT" && request.path === CANCEL_PATH) {
+          completed = true;
+          return { status: 409, body: { request_id: REQUEST_ID, status: "ALREADY_COMPLETED" } };
+        }
+        return completed ? finished(request) : waiting(request);
+      };
+      await expect(
+        comfy.models.subscribe(
+          MODEL,
+          {},
+          {
+            timeoutMs: 1200,
+            detachOnTimeout: true,
+            signal: controller.signal,
+            onQueueUpdate: (update) => {
+              if (update.completed) controller.abort(reason);
+            },
+          },
+        ),
+      ).rejects.toBe(reason);
+      expect(
+        server.state.requests.filter((r) => r.method === "GET" && r.path === REQUEST_PATH),
+      ).toHaveLength(0);
+    });
+  });
+
+  it("preserves the default subscription timeout after a terminal refusal", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const waiting = queueScript({
+        statuses: [IN_PROGRESS],
+        statusHeaders: { "Retry-After": "30" },
+      });
+      server.state.respond = (request) => {
+        if (request.method === "PUT" && request.path === CANCEL_PATH)
+          return {
+            status: 409,
+            body: { request_id: REQUEST_ID, status: "ALREADY_COMPLETED" },
+          };
+        return waiting(request);
+      };
+      await expect(
+        comfy.models.subscribe(MODEL, {}, { timeoutMs: 1_200, detachOnTimeout: false }),
+      ).rejects.toMatchObject({
+        code: "request_timeout",
+        details: { queuedRequestId: REQUEST_ID },
+      });
+      expect(
+        server.state.requests.filter((r) => r.method === "GET" && r.path === REQUEST_PATH),
+      ).toHaveLength(0);
+      expect(server.state.requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+    });
+  });
+
+  it("keeps the original request ID in the default timeout", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const waiting = queueScript({
+        statuses: [IN_PROGRESS],
+        statusHeaders: { "Retry-After": "30" },
+      });
+      server.state.respond = (request) => {
+        if (request.method === "PUT" && request.path === CANCEL_PATH) {
+          return { status: 422, body: { request_id: REQUEST_ID, status: "IN_FLIGHT" } };
+        }
+        return waiting(request);
+      };
+
+      const options: SubscribeOptions = { timeoutMs: 1_200 };
+      const result: Promise<RunResult> = comfy.models.subscribe(MODEL, {}, options);
+      await expect(result).rejects.toMatchObject({
+        code: "request_timeout",
+        details: { queuedRequestId: REQUEST_ID },
+      });
+    });
+  });
+
+  it.each([
+    { status: "IN_FLIGHT" },
+    { request_id: REQUEST_ID, status: "IN_FLIGHT" },
+    { request_id: "another-request", status: "ALREADY_COMPLETED" },
+    { request_id: REQUEST_ID, status: "IN_FLIGHT", error: { code: "in_flight" } },
+  ])("preserves the timeout for an unverified cancellation response", async (body) => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const waiting = queueScript({
+        statuses: [IN_PROGRESS],
+        statusHeaders: { "Retry-After": "30" },
+      });
+      server.state.respond = (request) => {
+        if (request.method === "PUT" && request.path === CANCEL_PATH) {
+          return { status: 409, body };
+        }
+        return waiting(request);
+      };
+
+      await expect(comfy.models.subscribe(MODEL, {}, { timeoutMs: 1_200 })).rejects.toMatchObject({
+        code: "request_timeout",
+        details: {
+          queuedRequestId: REQUEST_ID,
+          cancellationError: expect.objectContaining({ httpStatus: 409 }),
+        },
+        cause: expect.objectContaining({ code: "request_timeout" }),
+      });
+    });
+  });
+
   it("issues one best-effort cancel on an abort, then re-throws the caller's abort", async () => {
     await withRouterStub(async (server) => {
       useStub(server);
@@ -2148,6 +2415,9 @@ describe("comfy.models.subscribe", () => {
 
       expect(err.code).toBe("request_timeout");
       expect(err.message).not.toContain("cancel exploded");
+      expect(err.details?.queuedRequestId).toBe(REQUEST_ID);
+      expect(err.cause).toMatchObject({ code: "request_timeout" });
+      expect(err.details?.cancellationError).toMatchObject({ httpStatus: 500 });
       // ONE attempt. A 500 is retryable, so without `retry: false` on the
       // cleanup cancel this would climb the caller's whole retry budget after
       // they had already stopped waiting.

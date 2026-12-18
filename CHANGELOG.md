@@ -11,6 +11,12 @@ remain the authoritative record for those versions.
 
 ## [Unreleased]
 
+### Added
+
+- `models.subscribe` accepts `detachOnTimeout: true` to return the original
+  request handle if Router refuses cancellation after dispatch. The default
+  timeout includes the original request ID for later collection.
+
 ## [0.7.0] - 2026-12-10
 
 <!--

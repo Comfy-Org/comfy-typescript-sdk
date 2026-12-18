@@ -132,6 +132,7 @@
     "Forbidden",
     "HashMismatch",
     "IdempotencyKeyReuse",
+    "InFlight",
     "InsufficientCredits",
     "InvalidWorkflow",
     "JobFailed",
