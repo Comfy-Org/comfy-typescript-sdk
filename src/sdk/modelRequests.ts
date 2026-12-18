@@ -135,6 +135,9 @@ export const DEFAULT_SUBMIT_TIMEOUT_MS = 60_000;
  */
 export const CANCEL_TIMEOUT_MS = 10_000;
 
+/** Separate payload-download allowance for opted-in terminal recovery. */
+const RECOVERY_RESULT_TIMEOUT_MS = 60_000;
+
 /**
  * Floor, in milliseconds, on the per-request deadline derived from what is
  * left of a caller's own.
@@ -473,6 +476,7 @@ export interface GetOptions extends WaitOptions {
    * `DEFAULT_MAX_RESPONSE_BYTES` (64 MiB); pass `null` to disable the
    * cap. The same knob, and the same semantics, as `RunOptions.maxBytes` on
    * `comfy.models.run`: a result past it rejects with `response_too_large`
+   * during ordinary collection; opted-in terminal recovery returns its handle instead.
    * (carrying `maxBytes`, and the queued request's id as `queuedRequestId`,
    * on `details`) and is not retried. The request stays collectable, so a
    * later call with a larger cap can still fetch it.
@@ -509,7 +513,10 @@ export interface SubscribeOptions extends SubmitOptions {
    * When the wait expires, the SDK makes one bounded cancellation attempt.
    * The default timeout exposes the original ID in `details.queuedRequestId`.
    * Set `detachOnTimeout: true` to receive its handle when Router refuses
-   * cancellation after dispatch. Cancelling the calling task still rejects.
+   * cancellation after dispatch. A verified terminal refusal also allows one
+   * status read (10s) and result download (60s), then detaches if recovery fails.
+   * Other cancellation errors still reject with the original timeout and ID.
+   * Cancelling the calling task still rejects.
    */
   timeoutMs?: number | null;
   detachOnTimeout?: false;
@@ -533,7 +540,7 @@ export interface SubscribeOptions extends SubmitOptions {
 
 /** Options for collecting a detached handle after a refused cancellation. */
 export type DetachingSubscribeOptions = Omit<SubscribeOptions, "detachOnTimeout"> & {
-  detachOnTimeout: boolean;
+  detachOnTimeout: true;
 };
 
 // -- wire reading ------------------------------------------------------------
@@ -1246,7 +1253,7 @@ function decode(response: QueueResponse, accepted: readonly number[]): unknown {
     }
   }
 
-  if ((response.status < 200 || response.status >= 300) && !accepted.includes(response.status)) {
+  if (response.status < 200 || response.status >= 300) {
     throw toRouterError(response.status, response.headers, body);
   }
   if (!parsed) {
@@ -1300,14 +1307,16 @@ function cancelRefusal(
     "error_type" in body
   )
     return undefined;
+  return matchesRequestId(body.request_id, requestId) ? status : undefined;
+}
+
+function matchesRequestId(returnedId: unknown, requestId: string): boolean {
+  if (typeof returnedId !== "string") return false;
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  if (
-    body.request_id === requestId ||
-    (uuid.test(requestId) && body.request_id.toLowerCase() === requestId.toLowerCase())
-  ) {
-    return status;
-  }
-  return undefined;
+  return (
+    returnedId === requestId ||
+    (uuid.test(requestId) && returnedId.toLowerCase() === requestId.toLowerCase())
+  );
 }
 
 /** Decode a cancel acceptance; the reserved refusal values require verification. */
@@ -1348,8 +1357,7 @@ function timedOut(requestId: string, timeoutMs: number, update: QueueUpdate | nu
   const status = update === null ? "unknown" : update.status;
   return new ComfyError(
     `model request ${requestId} was not complete after ${String(timeoutMs)}ms ` +
-      `(status: ${status}); it is still running — raise timeoutMs, or use ` +
-      "comfy.models.handle() to collect it later",
+      `(status: ${status}); check the request with comfy.models.handle() before collecting it later`,
     { code: "request_timeout", requestId: null, details: { queuedRequestId: requestId } },
   );
 }
@@ -1460,6 +1468,7 @@ export class RequestHandle<TData = unknown> {
     budgetMs: number | null;
     retry: RetryOptions | false;
     envelopeBytes?: number | null;
+    verifyIdentity?: boolean;
   }): Promise<QueueUpdate> {
     const response = await send({
       method: "GET",
@@ -1477,7 +1486,20 @@ export class RequestHandle<TData = unknown> {
         "collect this request with comfy.models.handle(model, details.queuedRequestId)" +
         ".get({ maxBytes }) and a larger maxBytes to read a status answer up to it",
     });
-    return updateFrom(decode(response, [200]), response, this.requestId, true);
+    const update = updateFrom(decode(response, [200]), response, this.requestId, true);
+    if (
+      options.verifyIdentity &&
+      (!matchesRequestId(update.raw.request_id, this.requestId) ||
+        update.raw.error != null ||
+        response.headers.has(ERROR_TYPE_HEADER))
+    ) {
+      throw invalidResponse(
+        "unverified recovery status",
+        response.headers.get(REQUEST_ID_HEADER),
+        response.status,
+      );
+    }
+    return update;
   }
 
   /**
@@ -1571,14 +1593,6 @@ export class RequestHandle<TData = unknown> {
    * {@link RequestHandle.requestId}, not by `replayed`.
    */
   async get(options: GetOptions = {}): Promise<RunResult<TData>> {
-    return await this.getWithCompletion(options);
-  }
-
-  /** @internal */
-  async getWithCompletion(
-    options: GetOptions,
-    onCompleted?: SubscribeOptions["onQueueUpdate"],
-  ): Promise<RunResult<TData>> {
     // Before the first poll, so a bad cap is reported without spending a wait.
     const maxBytes = resolveMaxBytes(options.maxBytes, "RequestHandle.get");
     const timeoutMs = options.timeoutMs ?? null;
@@ -1586,7 +1600,6 @@ export class RequestHandle<TData = unknown> {
     let completion: QueueUpdate | null = null;
     const envelopeBytes = statusEnvelopeBytes(options.maxBytes !== undefined, maxBytes);
     for await (const update of this.follow(options, envelopeBytes)) completion = update;
-    if (completion?.completed) await onCompleted?.(completion);
     return await this.collect(completion, {
       signal: options.signal,
       budgetMs: remainingMs(deadlineAt),
@@ -1859,8 +1872,57 @@ export class RequestHandle<TData = unknown> {
     const response = await this.#requestCancel({ timeoutMs: CANCEL_TIMEOUT_MS, retry: false });
     const refusal = cancelRefusal(response, this.requestId);
     if (refusal) return refusal;
-    decodeCancelResponse(response);
+    const body = decodeCancelResponse(response);
+    if (
+      response.status === 200 &&
+      isRecord(body) &&
+      body.status === COMPLETED &&
+      matchesRequestId(body.request_id, this.requestId) &&
+      body.error == null &&
+      body.error_type == null &&
+      !response.headers.has(ERROR_TYPE_HEADER)
+    ) {
+      return "ALREADY_COMPLETED";
+    }
     return undefined;
+  }
+
+  /** @internal Verify terminal state once, then collect within a separate download allowance. */
+  async recoverTerminal(
+    options: GetOptions,
+    onCompleted?: SubscribeOptions["onQueueUpdate"],
+  ): Promise<RunResult<TData> | undefined> {
+    const maxBytes = resolveMaxBytes(options.maxBytes, "RequestHandle.get");
+    let completion: QueueUpdate;
+    try {
+      completion = await this.#poll({
+        signal: options.signal,
+        budgetMs: CANCEL_TIMEOUT_MS,
+        retry: options.retry ?? this.#retry,
+        envelopeBytes: statusEnvelopeBytes(options.maxBytes !== undefined, maxBytes),
+        verifyIdentity: true,
+      });
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      return undefined;
+    }
+    options.signal?.throwIfAborted();
+    if (!completion.completed) return undefined;
+    await onCompleted?.(completion);
+    options.signal?.throwIfAborted();
+    const errorType = completion.raw.error_type;
+    if (errorType != null && errorType !== "") return undefined;
+    try {
+      return await this.collect(completion, {
+        signal: options.signal,
+        budgetMs: RECOVERY_RESULT_TIMEOUT_MS,
+        retry: options.retry ?? this.#retry,
+        maxBytes,
+      });
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      return undefined;
+    }
   }
 
   /** @internal */
@@ -2010,56 +2072,39 @@ export async function subscribe<TData = unknown>(
           try {
             outcome = await handle.cancelAfterWait();
           } catch (cancelError) {
+            if (options.signal?.aborted) throw options.signal.reason;
             if (exc instanceof ComfyError && exc.code === "request_timeout") {
               throw new ComfyError(exc.message, {
                 code: exc.code,
                 requestId: exc.requestId,
-                details: { ...exc.details, queuedRequestId: handle.requestId },
-                cause: cancelError,
+                httpStatus: exc.httpStatus,
+                idempotencyKey: exc.idempotencyKey,
+                retryAfter: exc.retryAfter,
+                refusalSubject: exc.refusalSubject,
+                details: {
+                  ...exc.details,
+                  queuedRequestId: handle.requestId,
+                  cancellationError: cancelError,
+                },
+                cause: exc,
               });
             }
             throw exc;
           }
-          if (options.detachOnTimeout && !options.signal?.aborted && outcome === "IN_FLIGHT") {
-            return { kind: "detached", model, requestId: handle.requestId, handle };
-          }
-          if (!options.signal?.aborted && outcome === "ALREADY_COMPLETED") {
-            let callbackFailed = false;
-            try {
-              return await handle.getWithCompletion(
-                {
-                  signal: options.signal,
-                  timeoutMs: CANCEL_TIMEOUT_MS,
-                  maxBytes: options.maxBytes,
-                },
+          if (options.signal?.aborted) throw options.signal.reason;
+          if (options.detachOnTimeout === true && outcome !== undefined) {
+            if (outcome === "ALREADY_COMPLETED") {
+              const result = await handle.recoverTerminal(
+                { signal: options.signal, retry: options.retry, maxBytes: options.maxBytes },
                 async (update) => {
-                  try {
-                    await options.onQueueUpdate?.(update);
-                  } catch (error) {
-                    callbackFailed = true;
-                    throw error;
-                  }
+                  if (changed(completion, update)) await options.onQueueUpdate?.(update);
                 },
               );
-            } catch (recoveryError) {
-              if (
-                callbackFailed ||
-                options.signal?.aborted ||
-                (recoveryError instanceof ComfyError &&
-                  recoveryError.details?.queuedRequestId === handle.requestId) ||
-                (recoveryError instanceof RouterError && recoveryError.httpStatus === null) ||
-                !(exc instanceof ComfyError) ||
-                exc.code !== "request_timeout"
-              ) {
-                throw recoveryError;
-              }
-              throw new ComfyError(exc.message, {
-                code: exc.code,
-                requestId: exc.requestId,
-                details: { ...exc.details, queuedRequestId: handle.requestId },
-                cause: recoveryError,
-              });
+              options.signal?.throwIfAborted();
+              if (result !== undefined) return result;
             }
+            options.signal?.throwIfAborted();
+            return { kind: "detached", model, requestId: handle.requestId, handle };
           }
         }
         throw exc;

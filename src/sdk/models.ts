@@ -980,7 +980,9 @@ export interface Models {
    * Set `detachOnTimeout: true` to receive a {@link DetachedRequest} when
    * Router refuses cancellation after dispatch. The run may continue and
    * bill on completion. By default the timeout includes the original ID in
-   * `details.queuedRequestId`. A terminal refusal collects the result.
+   * `details.queuedRequestId`. With the opt-in, a verified terminal refusal
+   * allows one bounded status read and up to 60 seconds to collect the result.
+   * If collection fails, the original handle is returned.
    *
    * That cancel is only possible ONCE THE SUBMIT HAS RETURNED A HANDLE. This
    * submits before it has anything to cancel, so a deadline that expires
@@ -996,7 +998,8 @@ export interface Models {
    * A completion carrying an `error_type` — which is how the server reports a
    * failure AND a cancellation — rejects with the typed exception from
    * `routerErrors` rather than resolving, so a `200` never comes back as a
-   * successful result.
+   * successful result. Opted-in terminal recovery preserves the handle if
+   * the verified completion failed.
    */
   subscribe<TData = unknown>(
     model: string,
