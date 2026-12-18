@@ -18,7 +18,8 @@ remain the authoritative record for those versions.
 - `models.subscribe` accepts `detachOnTimeout: true` to return the original
   request handle if Router refuses cancellation after dispatch. The default
   timeout includes the original request ID for later collection.
-- Typed Router errors `NoOutput` and `PersistOutputsForbidden`.
+- Typed Router errors `routerErrors.NoOutput` and
+  `routerErrors.PersistOutputsForbidden`.
 
 ### Fixed
 
