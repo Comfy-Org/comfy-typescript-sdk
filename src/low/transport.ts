@@ -606,17 +606,19 @@ export class ComfyLow {
    * job's inputs, one step back.
    *
    * Lineage is Comfy Cloud only and enabled per workspace: where it is not
-   * enabled this is a {@link NotFound}, the same as for an unknown asset.
+   * enabled this is a `NotFound`, the same as for an unknown asset.
    * Self-hosted servers and deployments answer `501` (`not_implemented`);
    * older self-hosted versions answer `404`.
    * Enum-like fields are open, so tolerate unknown values.
    */
   async getAssetLineage(
     assetId: string,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; timeoutMs?: number | null } = {},
   ): Promise<AssetLineageResponse> {
-    const response = await this.request("GET", `/assets/${encodeURIComponent(assetId)}/lineage`, {
+    const path = `/assets/${pathSegment(assetId, "assetId", "asset")}/lineage`;
+    const response = await this.request("GET", path, {
       signal: options.signal,
+      timeoutMs: options.timeoutMs,
     });
     return this.parseOrRaise<AssetLineageResponse>(response, [200]);
   }
@@ -632,16 +634,21 @@ export class ComfyLow {
   async getAssetLineageSources(
     assetId: string,
     slotRef: string,
-    options: { cursor?: string; limit?: number; signal?: AbortSignal } = {},
+    options: {
+      cursor?: string;
+      limit?: number;
+      signal?: AbortSignal;
+      timeoutMs?: number | null;
+    } = {},
   ): Promise<AssetLineageSourcesResponse> {
     const query = new URLSearchParams({ slot_ref: slotRef });
     if (options.cursor !== undefined) query.set("cursor", options.cursor);
     if (options.limit !== undefined) query.set("limit", String(options.limit));
-    const response = await this.request(
-      "GET",
-      `/assets/${encodeURIComponent(assetId)}/lineage/sources?${query.toString()}`,
-      { signal: options.signal },
-    );
+    const path = `/assets/${pathSegment(assetId, "assetId", "asset")}/lineage/sources`;
+    const response = await this.request("GET", `${path}?${query.toString()}`, {
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
     return this.parseOrRaise<AssetLineageSourcesResponse>(response, [200]);
   }
 
@@ -735,11 +742,13 @@ export class ComfyLow {
    * job as the `404`.
    */
   async getJobInputs(
-    jobIdOrUrl: string,
-    options: { signal?: AbortSignal } = {},
+    jobId: string,
+    options: { signal?: AbortSignal; timeoutMs?: number | null } = {},
   ): Promise<JobInputsResponse> {
-    const response = await this.request("GET", `${jobBasePath(jobIdOrUrl)}/inputs`, {
+    const path = `/jobs/${pathSegment(jobId, "jobId", "job")}/inputs`;
+    const response = await this.request("GET", path, {
       signal: options.signal,
+      timeoutMs: options.timeoutMs,
     });
     return this.parseOrRaise<JobInputsResponse>(response, [200]);
   }

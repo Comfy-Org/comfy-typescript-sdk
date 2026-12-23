@@ -310,11 +310,28 @@ describe("ComfyLow transport", () => {
     });
   });
 
-  it("getJobInputs given a job link appends /inputs to it", async () => {
-    server.state.lineage = { status: 200, body: {} };
-    await low.getJobInputs("/api/v2/jobs/job_01/");
-    expect(server.state.lineageLastUrl?.pathname).toBe("/api/v2/jobs/job_01/inputs");
+  it.each([".", "..", ""])("lineage reads reject the id %j without a request", async (id) => {
+    await expect(low.getAssetLineage(id)).rejects.toBeInstanceOf(TypeError);
+    await expect(low.getAssetLineageSources(id, "slot")).rejects.toBeInstanceOf(TypeError);
+    await expect(low.getJobInputs(id)).rejects.toBeInstanceOf(TypeError);
+    expect(server.state.lineageLastUrl).toBeNull();
   });
+
+  it("lineage reads honor a per-call timeoutMs", async () => {
+    const hang: typeof fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    const slow = new ComfyLow(server.baseUrl, undefined, { fetch: hang });
+    const options = { timeoutMs: 10 };
+    for (const read of [
+      slow.getAssetLineage("a", options),
+      slow.getAssetLineageSources("a", "slot", options),
+      slow.getJobInputs("j", options),
+    ]) {
+      await expect(read).rejects.toMatchObject({ name: "TimeoutError" });
+    }
+  }, 2000);
 
   // -- getJobLogs ---------------------------------------------------------
 

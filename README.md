@@ -1392,6 +1392,7 @@ The lineage reads (where an asset came from) are on `ComfyLow` only:
   possible sources of one input slot; `slotRef` is the `slot_ref` from
   `getAssetLineage`.
 - `getJobInputs(jobId)`: a job's recorded inputs and where each came from.
+  It takes a job ID, not a job link.
 
 Lineage is Comfy Cloud only and enabled per workspace. Where it is not enabled
 these answer `404` (`NotFound`), the same as an unknown asset or job.
