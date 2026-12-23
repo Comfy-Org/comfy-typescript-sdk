@@ -607,7 +607,8 @@ export class ComfyLow {
    *
    * Lineage is Comfy Cloud only and enabled per workspace: where it is not
    * enabled this is a {@link NotFound}, the same as for an unknown asset.
-   * Self-hosted servers and deployments answer `501` (`not_implemented`).
+   * Self-hosted servers and deployments answer `501` (`not_implemented`);
+   * older self-hosted versions answer `404`.
    * Enum-like fields are open, so tolerate unknown values.
    */
   async getAssetLineage(
@@ -625,7 +626,8 @@ export class ComfyLow {
    * input slot may have come from. `slotRef` is the `slot_ref` that
    * {@link getAssetLineage} returned for the slot. Pass the previous page's
    * `next_cursor` as `cursor`; `limit` above 50 is read as 50.
-   * Availability is as for {@link getAssetLineage}.
+   * A bad `slotRef` is a `404` `job_not_found`. Availability is as for
+   * {@link getAssetLineage}.
    */
   async getAssetLineageSources(
     assetId: string,

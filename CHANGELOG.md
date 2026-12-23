@@ -17,7 +17,7 @@ remain the authoritative record for those versions.
   `@comfyorg/sdk/low`, for reading where an asset or a job's inputs came from.
   Lineage is Comfy Cloud only and enabled per workspace: the calls raise
   `NotFound` where it is not enabled, and self-hosted servers and deployments
-  answer `501` (`not_implemented`).
+  answer `501` (`not_implemented`); older self-hosted versions answer `404`.
 
 ## [0.8.0] - 2026-12-18
 

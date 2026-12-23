@@ -862,7 +862,7 @@ that fetches by URL, e.g. an image-to-image model behind Comfy Router — see
 A committed asset also exposes `jobId` — the ID of the job that produced it,
 `undefined` for an asset no job produced, such as a fresh upload (an upload
 whose file path and bytes match an existing job output resolves to that output
-and carries its job) — and `expiresAt`, its retention deadline (`undefined` if it never expires).
+and carries its job) — and `expiresAt`, when its content may stop being served (`undefined` if it never expires).
 Delete one with `asset.delete()` on a handle you already hold (throws if the
 handle was never committed — there's nothing to delete yet), or
 `client.assets.delete(id)` to delete by UUID without fetching first. Deleting
@@ -994,7 +994,7 @@ A `Job` handle reads whatever state it currently holds — nothing re-fetches im
 | `job.createdAt`       | `Date`                                        | When the server accepted the job                                                                                 |
 | `job.startedAt`       | `Date \| null`                                | When it started executing; `null` while still queued                                                             |
 | `job.completedAt`     | `Date \| null`                                | When it reached a terminal state; `null` before it did                                                           |
-| `job.expiresAt`       | `Date`                                        | Retention deadline — after this the job and its outputs are gone                                                 |
+| `job.expiresAt`       | `Date`                                        | Output content may stop being served after this; the job record stays                                            |
 | `job.progress`        | `Progress \| null`                            | Latest progress snapshot the handle holds (see the caveat below)                                                 |
 | `job.queuePosition`   | `number \| null`                              | Place in the queue as of the state the handle holds                                                              |
 | `job.metrics`         | `Record<string, number \| null> \| undefined` | Per-run measurements (`queue_ms`, `execution_ms`, …); `undefined` on a surface that reports none                 |
@@ -1179,8 +1179,8 @@ answers `null` for every job. Read it after a terminal status; a `null` read
 after that is final. The SDK follows
 the job's own `urls.logs` link and returns `null` without a request when the
 server offers none, which is a surface saying it captures no logs for any job.
-It 404s under the same conditions `client.jobs.get()` does: unknown, not yours,
-or past retention.
+It 404s under the same conditions `client.jobs.get()` does: unknown or not
+yours.
 
 ## Typed errors
 
@@ -1396,7 +1396,7 @@ The lineage reads (where an asset came from) are on `ComfyLow` only:
 Lineage is Comfy Cloud only and enabled per workspace. Where it is not enabled
 these answer `404` (`NotFound`), the same as an unknown asset or job.
 Self-hosted servers and deployments answer `501` (an `ApiError` with code
-`not_implemented`).
+`not_implemented`); older self-hosted versions answer `404`.
 
 The generated part of `low` (`src/low/generated/*`) is produced by
 [`@hey-api/openapi-ts`](https://heyapi.dev) from `spec/openapi.yaml`, a

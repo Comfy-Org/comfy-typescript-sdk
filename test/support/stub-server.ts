@@ -155,7 +155,7 @@ export interface ServerState {
    * captures no logs at all, so a client should not spend a request. */
   jobUrlsIncludeLogs: boolean;
   /** When true, `GET /jobs/{id}/logs` 404s with `job_not_found` — the job
-   * itself is unknown, not yours, or past retention. */
+   * itself is unknown or not yours. */
   jobLogsGone: boolean;
   /**
    * Shallow-merged over the `GET /jobs/{id}` body, so a test can serve the

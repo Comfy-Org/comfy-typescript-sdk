@@ -163,7 +163,7 @@ export class Job {
     return toDate(this.model.completed_at);
   }
 
-  /** Retention deadline — after this the job and its outputs are gone. A platform property, not an API constant. */
+  /** Output content may stop being served after this; the job record stays. A platform property, not an API constant. */
   get expiresAt(): Date {
     return requireDate(this.model.expires_at, "expires_at", this.model.id);
   }
