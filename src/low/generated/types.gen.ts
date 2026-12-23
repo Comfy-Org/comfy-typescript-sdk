@@ -27,7 +27,7 @@ export type Asset = {
     url: string;
     url_expires_at: string;
     /**
-     * Retention deadline for the asset itself (distinct from `url_expires_at`, the signed URL's validity). Null or absent means the asset is non-expiring. On a dedup-hit create response the deadline may be later than now + the requested/default retention: re-referencing content extends its retention, never shortens it.
+     * When the asset's content may stop being served (distinct from `url_expires_at`, the signed URL's validity). On Comfy Cloud the record stays past it; where a serverless deployment sweeps expired assets, the record is deleted with the content. Null or absent means the asset is non-expiring. On a dedup-hit create response the deadline may be later than now + the requested/default retention: re-referencing content extends its retention, never shortens it.
      */
     expires_at?: string | null;
     /**
@@ -41,7 +41,7 @@ export type Asset = {
 };
 
 /**
- * One execution of a workflow. Durable from creation until `expires_at`; `outputs` populates incrementally during execution.
+ * One execution of a workflow. The record is durable from creation; output content may stop being served at `expires_at`. `outputs` populates incrementally during execution.
  */
 export type Job = {
     id: string;
@@ -50,9 +50,12 @@ export type Job = {
     started_at: string | null;
     completed_at: string | null;
     /**
-     * Retention deadline — a platform property, not an API constant.
+     * When the job's output content may stop being served — a platform property, not an API constant. The job record stays past it.
      */
     expires_at: string;
+    /**
+     * On a deployment, the job's place among the jobs waiting for one of its workers, oldest first; 1 is next. Null once a worker has the job, and where the serving surface does not report it.
+     */
     queue_position: number | null;
     /**
      * The latest progress snapshot; same data the SSE stream pushes.
@@ -152,10 +155,250 @@ export type JobWorkflowResponse = {
      * Discriminates the `workflow` field's shape. `save`: the original authoring workflow JSON, at the version pinned to the job. `api`: the executed API-format prompt graph.
      */
     format: 'save' | 'api';
+    /**
+     * Comfy Cloud only. The saved workflow the job ran from, as checked at submit. Null when lineage is not enabled for the workspace, when not captured, or when the caller cannot read that workflow; then `workflow_version_id`, `pin`, `forked_from_workflow_id` and `forked_from_version_id` are null too. `stored_graph` and `run_canvas` do not follow this rule. Comfy Cloud always sends all seven of these fields; other surfaces may send them as null or leave them out, so treat a missing field as null.
+     */
+    cloud_workflow_id?: string | null;
+    /**
+     * The saved version the job ran from, as checked at submit.
+     */
+    workflow_version_id?: string | null;
+    /**
+     * Whether the submitted canvas matched `workflow_version_id`: `verified`, `mismatch` or `none`. Open: clients tolerate unknown values.
+     */
+    pin?: string | null;
+    /**
+     * The workflow the job's workflow was copied from, if the caller can read it.
+     */
+    forked_from_workflow_id?: string | null;
+    /**
+     * The version the job's workflow was copied from, if the caller can read it.
+     */
+    forked_from_version_id?: string | null;
+    /**
+     * Whether the stored executed graph is the one that ran: `intact` or `removed`. Follows the job's capture, not the caller's access to the saved workflow: the same value as the job's inputs read. Not yet computed on this route: always null for now. Open: clients tolerate unknown values.
+     */
+    stored_graph?: string | null;
+    /**
+     * Set when the canvas was checked (`pin` is not null) and the response is `format: api`; null otherwise, and when no canvas was submitted. It is the editor canvas submitted with the job, what ran, not a saved version: `extra_data.extra_pnginfo.workflow` only, the one part of `extra_data` this route ever returns; the rest can carry credentials.
+     */
+    run_canvas?: {
+        [key: string]: unknown;
+    } | null;
+};
+
+export type LineageSource = {
+    asset_id: string;
+    /**
+     * The output's job; null unless the caller can read it.
+     */
+    job_id: string | null;
+};
+
+/**
+ * Set when the file was made by editing another file; `sources` then match that file.
+ */
+export type LineageEdit = {
+    /**
+     * `edited` or `stripped`. Open: clients tolerate unknown values.
+     */
+    via: string;
+    /**
+     * True for `edited`: the uploader's claim, which the server did not verify. False for `stripped`, the server's own record.
+     */
+    claimed: boolean;
+} | null;
+
+/**
+ * Copies of the same file with the same owner, sources and edit ("N copies of the same upload"). Carries no owner id.
+ */
+export type LineageGroup = {
+    count: number;
+    asset_ids: Array<string>;
+    /**
+     * Readable outputs these records may have been made from.
+     */
+    sources: Array<LineageSource>;
+    /**
+     * More readable sources matched than are listed.
+     */
+    sources_truncated: boolean;
+    edit: LineageEdit;
+};
+
+/**
+ * One input slot. When `state` is `unavailable`, `via`, `match`, `digest` and `asset_id` are null and `groups` is empty, so missing and restricted look the same.
+ */
+export type LineageInput = {
+    node_id: string;
+    /**
+     * The input name on the node.
+     */
+    slot: string;
+    /**
+     * Position within a list-valued input; 0 otherwise.
+     */
+    item_index: number;
+    /**
+     * `ok` (one readable record), `ambiguous` (several readable candidates), `deleted` (only deleted records the caller can read remain), `external` (a readable record imported from a URL) or `unavailable` (everything else). Open: clients tolerate unknown values and render an unknown `state` as `unavailable`.
+     */
+    state: string;
+    /**
+     * How the job got the file: `upload` or `output_ref` today. Open: clients tolerate unknown values.
+     */
+    via: string | null;
+    /**
+     * How the record was matched; `digest` for every input today. Open.
+     */
+    match: string | null;
+    /**
+     * `blake3:<hex>` of the bytes the job read.
+     */
+    digest: string | null;
+    /**
+     * The matched record, set only when the caller can read it (`state` `ok` or `external`); null otherwise.
+     */
+    asset_id: string | null;
+    /**
+     * Set when the slot could not be checked against the graph: `not_recorded`, `graph_removed` or `too_many_inputs`. Open: clients tolerate unknown values.
+     */
+    reason: string | null;
+    /**
+     * The first 10 readable candidate records, newest first, one card per set of copies with the same owner, sources and edit. Hidden records are never listed or counted.
+     */
+    groups: Array<LineageGroup>;
+    /**
+     * True when `groups` is not every readable match. Page on with `GET /api/v2/assets/{id}/lineage/sources` and `slot_ref`.
+     */
+    truncated: boolean;
+    /**
+     * Opaque token naming this slot for `/lineage/sources`. Null when there is nothing to page.
+     */
+    slot_ref: string | null;
+};
+
+/**
+ * The saved workflow the job ran from, as checked at submit. Null when the job has no capture. When the caller cannot read the linked saved workflow, or it was deleted, every field is null, `pin` included. A job linked to no saved workflow returns only `pin: none` set.
+ */
+export type LineageCapture = {
+    cloud_workflow_id: string | null;
+    workflow_version_id: string | null;
+    /**
+     * The saved workflow's current name. Null exactly when `cloud_workflow_id` is.
+     */
+    workflow_name: string | null;
+    /**
+     * The number of `workflow_version_id` within its workflow (1, 2, ...). Null when `workflow_version_id` is null or that version is gone.
+     */
+    version: number | null;
+    /**
+     * Whether the submitted canvas matched `workflow_version_id`: `verified`, `mismatch` or `none`. Open: clients tolerate unknown values.
+     */
+    pin: string | null;
+    /**
+     * The workflow this one was copied from.
+     */
+    forked_from_workflow_id: string | null;
+    /**
+     * The version this one was copied from.
+     */
+    forked_from_version_id: string | null;
+} | null;
+
+/**
+ * A job's inputs as the caller sees them.
+ */
+export type JobInputsResponse = {
+    /**
+     * False when no input links were recorded: `inputs` then come from a best-effort scan of the stored graph, each with `reason: not_recorded`, and an empty list does not mean the job read nothing.
+     */
+    inputs_recorded: boolean;
+    /**
+     * True when every file input the stored graph names has a recorded input link. False says the list may be partial, not that the read failed.
+     */
+    inputs_complete: boolean;
+    /**
+     * Whether the job's stored graph is the one that ran: `intact` or `removed`. Null when the job has no capture. Open: clients tolerate unknown values.
+     */
+    stored_graph: string | null;
+    inputs: Array<LineageInput>;
+};
+
+/**
+ * An asset's lineage, one step back. With `job: null`, `capture` is null, `inputs` is empty, `inputs_recorded` and `inputs_complete` are false and `stored_graph` is null.
+ */
+export type AssetLineageResponse = {
+    asset: {
+        id: string;
+        /**
+         * `blake3:<hex>`; null when not yet computed.
+         */
+        hash: string | null;
+        edit: LineageEdit;
+        /**
+         * Readable outputs with the same content created at or before this file. Null when `hash` is null.
+         */
+        sources: Array<LineageSource> | null;
+        /**
+         * More readable sources matched than are listed.
+         */
+        sources_truncated: boolean;
+    };
+    /**
+     * The producing job. Null when there is none or the caller cannot read it; the two look the same on purpose.
+     */
+    job: {
+        id: string;
+        create_time: string;
+        /**
+         * The job's status, as `GET /api/v2/jobs/{id}` shows it. Open.
+         */
+        status: string;
+        /**
+         * Who submitted the job. Null once that account has asked to be deleted.
+         */
+        run_by: {
+            /**
+             * The user id.
+             */
+            id: string;
+            /**
+             * The user's display name; empty when none is on file.
+             */
+            name: string;
+        } | null;
+    } | null;
+    capture: LineageCapture;
+    /**
+     * As on `JobInputsResponse`.
+     */
+    inputs_recorded: boolean;
+    /**
+     * As on `JobInputsResponse`.
+     */
+    inputs_complete: boolean;
+    /**
+     * As on `JobInputsResponse`.
+     */
+    stored_graph: string | null;
+    inputs: Array<LineageInput>;
+};
+
+export type AssetLineageSourcesResponse = {
+    groups: Array<LineageGroup>;
+    /**
+     * The scan stopped at its cap of 1,000 readable candidates, so the list was cut.
+     */
+    truncated: boolean;
+    /**
+     * Pass back as `cursor` for the next page. Absent on the last page.
+     */
+    next_cursor?: string;
 };
 
 /**
  * Lifecycle: queued → running → succeeded | failed | expired;
+ * a job sent to a deployment stays queued until a worker has it;
  * a cancel request, or the deletion of the deployment the job is running
  * on, moves running → canceling → canceled.
  * Terminal states: succeeded, canceled, failed, expired.
@@ -195,7 +438,7 @@ export type Progress = {
 };
 
 /**
- * A committed job output. Outputs are assets: `id` is the asset UUID, retrievable via GET /api/v2/assets/{id} for as long as the job is retained. `hash` is lazily computed and may be null on the retrieval hot path.
+ * A committed job output. Outputs are assets: `id` is the asset UUID, retrievable via GET /api/v2/assets/{id}; its content may stop being served at `expires_at`, and where a serverless deployment sweeps expired assets the record is deleted with it. `hash` is lazily computed and may be null on the retrieval hot path.
  */
 export type Output = {
     /**
@@ -260,7 +503,7 @@ export type JobNodeError = {
 };
 
 /**
- * One problem found with a node. `type` is the code for it: ComfyUI's (for example `value_not_in_list`, `value_bigger_than_max`, `dependency_cycle`), or one of the gateway's, sent where its submit checks are switched on: `unknown_node_class` (a node class the deployment's build does not contain), `waits_for_browser` (a node the workflow would run whose class waits for a browser tab to answer while the job runs, which a deployment never has), `invalid_node` (the node is not a JSON object), `invalid_inputs` (its `inputs` is present but not an object, refused only where the deployment's ComfyUI would fail such a node anyway, so no workflow that runs today is refused), or `invalid_class_type` (its `class_type` is missing or is not a non-empty string). ComfyUI's `missing_node_type` means the same as `unknown_node_class`, found after dispatch rather than at submit. For either, `message` ends naming the node pack that provides the class where the Comfy node registry knows one. `details` usually starts with the input it is about.
+ * One problem found with a node. `type` is the code for it: ComfyUI's (for example `value_not_in_list`, `value_bigger_than_max`, `dependency_cycle`), or one of the gateway's. The gateway always sends `model_not_allowed`: a node the workflow would run loads a model from the workspace's library that the deployment's Release model policy does not allow, because the build runs only the models it allows and this one is not among them, or because the policy blocks it; add the model to the build to use it. Where its submit checks are switched on, it also sends `unknown_node_class` (a node class the deployment's build does not contain), `waits_for_browser` (a node the workflow would run whose class waits for a browser tab to answer while the job runs, which a deployment never has), `invalid_node` (the node is not a JSON object), `invalid_inputs` (its `inputs` is present but not an object, refused only where the deployment's ComfyUI would fail such a node anyway, so no workflow that runs today is refused), or `invalid_class_type` (its `class_type` is missing or is not a non-empty string). ComfyUI's `missing_node_type` means the same as `unknown_node_class`, found after dispatch rather than at submit. For either, `message` ends naming the node pack that provides the class where the Comfy node registry knows one. `details` usually starts with the input it is about.
  */
 export type JobNodeErrorReason = {
     type: string;
@@ -284,7 +527,8 @@ export type JobNodeErrorReason = {
  * but its GPU provider is not taking work on it yet; retry),
  * `deployment_lookup_unavailable` (503 + Retry-After, on any
  * operation: the deployment the address names could not be looked up
- * just now; nothing was done, so retry), `database_unavailable` (503 +
+ * just now, or, on a job submit, the model policy of its Release could
+ * not be read; nothing was done, so retry), `database_unavailable` (503 +
  * Retry-After, only on a job submit: the job could not be saved just
  * now and nothing was started, so retry), `auth_unavailable` (503 +
  * Retry-After, on any operation: the credential could not be checked
@@ -402,7 +646,7 @@ export type PostAssetsErrors = {
      */
     409: ErrorEnvelope;
     /**
-     * The upload is over a body limit, sent by the edge proxy or the server's body limit. On Comfy Cloud (200 MB, 200,000,000 bytes) and on deployment-scoped surfaces (110 MB, 110,000,000 bytes) the server's own body limit (the Echo layer) sends a plain 413 before the upload is handled when the request declared a `Content-Length` over it; a body without a declared length is not guaranteed this 413. An edge proxy in front of the surface can also refuse a large body — including a chunked one, whether or not a `Content-Length` is declared — with its own 413; in production a CDN edge in front of Comfy Cloud refuses a body over its upload cap before it reaches the server. This spec attaches no schema to the 413 response, so none of these bodies can be decoded from it: the server's 413 is not an `ErrorEnvelope`, and while the self-hosted proxy refuses a file over its configured cap (100 MiB by default) with an `ErrorEnvelope` whose code is `payload_too_large`, that body is untyped here too. Because the server can refuse on the declared `Content-Length` (and the edge before the body is read), a client that writes the whole body before reading the response may see the connection reset and lose the 413. Check the body size before sending; `Expect: 100-continue` helps only when every hop in front of the server waits for the server's answer instead of replying `100 Continue` itself.
+     * The upload is over a body limit, sent by the edge proxy or the server's body limit. On Comfy Cloud (200 MB, 200,000,000 bytes) and on deployment-scoped surfaces (160 MB, 160,000,000 bytes) the server's own body limit (the Echo layer) sends a plain 413 before the upload is handled when the request declared a `Content-Length` over it; a body without a declared length is not guaranteed this 413. An edge proxy in front of the surface can also refuse a large body — including a chunked one, whether or not a `Content-Length` is declared — with its own 413; in production a CDN edge in front of Comfy Cloud refuses a body over its upload cap before it reaches the server. This spec attaches no schema to the 413 response, so none of these bodies can be decoded from it: the server's 413 is not an `ErrorEnvelope`, and while the self-hosted proxy refuses a file over its configured cap (100 MiB by default) with an `ErrorEnvelope` whose code is `payload_too_large`, that body is untyped here too. Because the server can refuse on the declared `Content-Length` (and the edge before the body is read), a client that writes the whole body before reading the response may see the connection reset and lose the 413. Check the body size before sending; `Expect: 100-continue` helps only when every hop in front of the server waits for the server's answer instead of replying `100 Continue` itself.
      */
     413: unknown;
     /**
@@ -418,7 +662,7 @@ export type PostAssetsErrors = {
      */
     500: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -485,7 +729,7 @@ export type AssetFromHashErrors = {
      */
     500: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -539,7 +783,7 @@ export type HeadAssetByHashErrors = {
      */
     500: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -588,7 +832,7 @@ export type DeleteAssetErrors = {
      */
     500: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -635,7 +879,7 @@ export type GetAssetErrors = {
      */
     500: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -696,7 +940,7 @@ export type GetAssetContentErrors = {
      */
     500: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -715,6 +959,113 @@ export type GetAssetContentResponses = {
 };
 
 export type GetAssetContentResponse = GetAssetContentResponses[keyof GetAssetContentResponses];
+
+export type GetAssetLineageData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v2/assets/{id}/lineage';
+};
+
+export type GetAssetLineageErrors = {
+    /**
+     * `unauthorized`: missing or invalid credentials. A credential that could not be checked answers `auth_unavailable` (503) instead.
+     */
+    401: ErrorEnvelope;
+    /**
+     * `forbidden` — authenticated but not allowed. On a serverless deployment, also `sso_required` — the key is valid, but the account must sign in through its organization's single sign-on, which does not accept this key; it can come back on any operation.
+     */
+    403: ErrorEnvelope;
+    /**
+     * `rate_limited` — the caller has exceeded a request rate limit for this account. Account/rate-scoped, not resource-specific — this can be returned even for a job, asset or deployment the caller doesn't own or that doesn't exist.
+     */
+    429: ErrorEnvelope;
+    /**
+     * `upstream_error` — an unexpected failure reaching or processing the request in this implementation's backing services. The message is always a generic, safe-to-display string; implementation detail (the specific upstream, its error text, transport failures) is never included here — see each implementation's own error-mapping notes. Every operation in this contract can fail this way.
+     */
+    500: ErrorEnvelope;
+    /**
+     * `not_implemented`: this surface does not serve lineage. Deployments and self-hosted servers always answer this.
+     */
+    501: ErrorEnvelope;
+    /**
+     * Any other refusal, with its status and `code`: `404` `asset_not_found` (as `GET /api/v2/assets/{id}`): the asset is unknown or not readable.
+     */
+    default: ErrorEnvelope;
+};
+
+export type GetAssetLineageError = GetAssetLineageErrors[keyof GetAssetLineageErrors];
+
+export type GetAssetLineageResponses = {
+    /**
+     * The asset's lineage.
+     */
+    200: AssetLineageResponse;
+};
+
+export type GetAssetLineageResponse = GetAssetLineageResponses[keyof GetAssetLineageResponses];
+
+export type GetAssetLineageSourcesData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query: {
+        /**
+         * Opaque slot token from `GET /api/v2/assets/{id}/lineage`. Do not build or edit one.
+         */
+        slot_ref: string;
+        /**
+         * The previous page's `next_cursor`, unchanged. Opaque and not signed: the server re-derives scope and access from `slot_ref` alone on every page and treats the cursor only as an untrusted scan position. Not well-formed: `400` `invalid_cursor`.
+         */
+        cursor?: string;
+        /**
+         * Most records per page. Above 50 is read as 50. Zero or less is `422` `invalid_request`.
+         */
+        limit?: number;
+    };
+    url: '/api/v2/assets/{id}/lineage/sources';
+};
+
+export type GetAssetLineageSourcesErrors = {
+    /**
+     * `unauthorized`: missing or invalid credentials. A credential that could not be checked answers `auth_unavailable` (503) instead.
+     */
+    401: ErrorEnvelope;
+    /**
+     * `forbidden` — authenticated but not allowed. On a serverless deployment, also `sso_required` — the key is valid, but the account must sign in through its organization's single sign-on, which does not accept this key; it can come back on any operation.
+     */
+    403: ErrorEnvelope;
+    /**
+     * `rate_limited` — the caller has exceeded a request rate limit for this account. Account/rate-scoped, not resource-specific — this can be returned even for a job, asset or deployment the caller doesn't own or that doesn't exist.
+     */
+    429: ErrorEnvelope;
+    /**
+     * `upstream_error` — an unexpected failure reaching or processing the request in this implementation's backing services. The message is always a generic, safe-to-display string; implementation detail (the specific upstream, its error text, transport failures) is never included here — see each implementation's own error-mapping notes. Every operation in this contract can fail this way.
+     */
+    500: ErrorEnvelope;
+    /**
+     * `not_implemented`: this surface does not serve lineage. Deployments and self-hosted servers always answer this.
+     */
+    501: ErrorEnvelope;
+    /**
+     * Any other refusal, with its status and `code`: `400` `invalid_cursor`, `404` `asset_not_found` (the asset is unknown or not readable) or `job_not_found` (bad `slot_ref`), `422` `invalid_request`.
+     */
+    default: ErrorEnvelope;
+};
+
+export type GetAssetLineageSourcesError = GetAssetLineageSourcesErrors[keyof GetAssetLineageSourcesErrors];
+
+export type GetAssetLineageSourcesResponses = {
+    /**
+     * One page of possible sources.
+     */
+    200: AssetLineageSourcesResponse;
+};
+
+export type GetAssetLineageSourcesResponse = GetAssetLineageSourcesResponses[keyof GetAssetLineageSourcesResponses];
 
 export type ListJobsData = {
     body?: never;
@@ -772,7 +1123,7 @@ export type ListJobsErrors = {
      */
     501: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -849,7 +1200,7 @@ export type PostJobsErrors = {
      */
     401: ErrorEnvelope;
     /**
-     * `insufficient_credits` (Cloud / serverless only).
+     * `insufficient_credits` (Cloud / serverless only). The code is the same for every refusal billing makes; `message` says which. Buying credits does not lift a budget. When a budget the workspace set refused the job, `details.denied_reason` names it (`workspace_cap_exceeded`, `user_cap_exceeded`, `api_key_cap_exceeded` on Comfy Cloud, or `deployment_cap_exceeded` on a deployment's address) and `details.budget`, when billing sent it, carries the budget's `scope_kind`, `resets_at` and `set_by`, never its limit or spend, whoever the credential belongs to. Any other refusal has no `details`.
      */
     402: ErrorEnvelope;
     /**
@@ -861,7 +1212,7 @@ export type PostJobsErrors = {
      */
     404: ErrorEnvelope;
     /**
-     * `invalid_workflow` (with per-node details), `workflow_format_ui`, `missing_asset`, `idempotency_key_reuse`, `metadata_invalid` (for a bad key or value, the message and `details.key` name the key; for more than 16 pairs, the message gives the count and there are no `details`), or `metadata_not_supported` (a surface that keeps no job labels yet). On a deployment, also `model_not_ready` (the workflow names a model file still being added to the deployment; send it again once the file shows Ready) or `model_failed` (the file was not added; remove it and add it again).
+     * `invalid_workflow` (with per-node details), `workflow_format_ui`, `missing_asset`, `idempotency_key_reuse`, `metadata_invalid` (for a bad key or value, the message and `details.key` name the key; for more than 16 pairs, the message gives the count and there are no `details`), or `metadata_not_supported` (a surface that keeps no job labels yet). On a deployment, also `model_not_ready` (the workflow names a model file still being added to the deployment; send it again once the file shows Ready) or `model_failed` (the file was not added; remove it and add it again). A workflow whose running nodes load a library model the deployment's Release model policy does not allow is `invalid_workflow`, with `model_not_allowed` node errors.
      */
     422: ErrorEnvelope;
     /**
@@ -873,7 +1224,7 @@ export type PostJobsErrors = {
      */
     500: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -920,7 +1271,7 @@ export type GetJobErrors = {
      */
     500: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -967,7 +1318,7 @@ export type GetJobWorkflowErrors = {
      */
     500: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -982,6 +1333,53 @@ export type GetJobWorkflowResponses = {
 };
 
 export type GetJobWorkflowResponse = GetJobWorkflowResponses[keyof GetJobWorkflowResponses];
+
+export type GetJobInputsData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v2/jobs/{id}/inputs';
+};
+
+export type GetJobInputsErrors = {
+    /**
+     * `unauthorized`: missing or invalid credentials. A credential that could not be checked answers `auth_unavailable` (503) instead.
+     */
+    401: ErrorEnvelope;
+    /**
+     * `forbidden` — authenticated but not allowed. On a serverless deployment, also `sso_required` — the key is valid, but the account must sign in through its organization's single sign-on, which does not accept this key; it can come back on any operation.
+     */
+    403: ErrorEnvelope;
+    /**
+     * `rate_limited` — the caller has exceeded a request rate limit for this account. Account/rate-scoped, not resource-specific — this can be returned even for a job, asset or deployment the caller doesn't own or that doesn't exist.
+     */
+    429: ErrorEnvelope;
+    /**
+     * `upstream_error` — an unexpected failure reaching or processing the request in this implementation's backing services. The message is always a generic, safe-to-display string; implementation detail (the specific upstream, its error text, transport failures) is never included here — see each implementation's own error-mapping notes. Every operation in this contract can fail this way.
+     */
+    500: ErrorEnvelope;
+    /**
+     * `not_implemented`: this surface does not serve lineage. Deployments and self-hosted servers always answer this.
+     */
+    501: ErrorEnvelope;
+    /**
+     * Any other refusal, with its status and `code`: `404` `job_not_found`.
+     */
+    default: ErrorEnvelope;
+};
+
+export type GetJobInputsError = GetJobInputsErrors[keyof GetJobInputsErrors];
+
+export type GetJobInputsResponses = {
+    /**
+     * The job's inputs.
+     */
+    200: JobInputsResponse;
+};
+
+export type GetJobInputsResponse = GetJobInputsResponses[keyof GetJobInputsResponses];
 
 export type GetJobLogsData = {
     body?: never;
@@ -1014,7 +1412,7 @@ export type GetJobLogsErrors = {
      */
     500: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -1069,7 +1467,7 @@ export type GetJobEventsErrors = {
      */
     501: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };
@@ -1116,7 +1514,7 @@ export type CancelJobErrors = {
      */
     500: ErrorEnvelope;
     /**
-     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output.
+     * On deployment-scoped surfaces, `deployment_lookup_unavailable`: the deployment this address names could not be looked up just now. The request was refused before it did anything (nothing was created, read, changed or canceled), so the same request can be sent again after `Retry-After`. Every operation at a deployment's address can answer this way. A job submit can also answer this 503 with `database_unavailable`: the job could not be saved just now and nothing was started, so the same request can be sent again after `Retry-After`. No other operation answers `database_unavailable`. On Comfy Cloud an asset upload can also answer this 503 with `upload_busy`: the server is busy with other uploads and nothing was stored, so the same upload can be sent again after `Retry-After`. Any operation can also answer this 503 with `auth_unavailable`: the credential could not be checked just now, so the same request can be sent again after `Retry-After`. A job status read can also answer it with `output_unavailable`: an output of the job could not be prepared just now, and the job is unchanged. A transient storage failure clears on a later read after `Retry-After`; an output whose stored address is broken answers it on every read until the platform repairs the output. A job submit also answers `deployment_lookup_unavailable` when a node the workflow would run loads a model from the workspace's library and the model policy of the deployment's Release could not be read just now: nothing was started, so the same request can be sent again after `Retry-After`.
      */
     503: ErrorEnvelope;
 };

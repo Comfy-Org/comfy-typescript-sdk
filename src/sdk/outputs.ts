@@ -2,8 +2,8 @@
  * Output handles — typed, range-aware download over an asset id.
  *
  * An output is an asset: the bytes are retrievable via `getAssetContent`
- * (which serves directly or redirects to a signed URL) for as long as the
- * job is retained. `toFile` streams to disk; `toBytes` buffers. Mirrors
+ * (which serves directly or redirects to a signed URL) until the content
+ * stops being served (see `Job.expiresAt`). `toFile` streams to disk; `toBytes` buffers. Mirrors
  * `comfy_sdk.outputs` in the Python SDK.
  */
 

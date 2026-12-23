@@ -21,12 +21,16 @@ export function normalizeProjectId(value: unknown): string | undefined {
 }
 
 /**
- * A URL path segment naming a project or user; a `project` segment is also
+ * A URL path segment holding an id; a `project` segment is also
  * checked as a project id. `encodeURIComponent` leaves `.` and `..` as they
  * are and fetch collapses them, so they would address a different route (with
  * the API key attached); they are rejected instead.
  */
-export function pathSegment(value: unknown, name: string, kind: "project" | "user"): string {
+export function pathSegment(
+  value: unknown,
+  name: string,
+  kind: "project" | "user" | "asset" | "job",
+): string {
   const segment = kind === "project" ? normalizeProjectId(value) : value;
   if (typeof segment !== "string" || segment === "") {
     throw new TypeError(`${name} must be a non-empty string`);

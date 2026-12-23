@@ -232,6 +232,107 @@ describe("ComfyLow transport", () => {
     expect(result).toEqual({ workflow: { nodes: [] }, format: "save" });
   });
 
+  // -- lineage ------------------------------------------------------------
+
+  const LINEAGE_READS = [
+    {
+      name: "getAssetLineage",
+      call: () => low.getAssetLineage("asset/1"),
+      path: "/api/v2/assets/asset%2F1/lineage",
+      notFound: "asset_not_found",
+      body: {
+        asset: { id: "asset_1", hash: null, edit: null, sources: null, sources_truncated: false },
+        job: null,
+        capture: null,
+        inputs_recorded: false,
+        inputs_complete: false,
+        stored_graph: null,
+        inputs: [],
+      },
+    },
+    {
+      name: "getAssetLineageSources",
+      call: () => low.getAssetLineageSources("asset/1", "slot"),
+      path: "/api/v2/assets/asset%2F1/lineage/sources",
+      notFound: "asset_not_found",
+      body: { groups: [], truncated: false, next_cursor: "page-2" },
+    },
+    {
+      name: "getJobInputs",
+      call: () => low.getJobInputs("job/1"),
+      path: "/api/v2/jobs/job%2F1/inputs",
+      notFound: "job_not_found",
+      body: { inputs_recorded: true, inputs_complete: true, stored_graph: "intact", inputs: [] },
+    },
+  ];
+
+  describe.each(LINEAGE_READS)("$name", ({ call, path, notFound, body }) => {
+    it("returns the response body from its own path", async () => {
+      server.state.lineage = { status: 200, body };
+      await expect(call()).resolves.toEqual(body);
+      expect(server.state.lineageLastUrl?.pathname).toBe(path);
+    });
+
+    it("maps a 404 to NotFound", async () => {
+      server.state.lineage = { status: 404, body: { error: { code: notFound, message: "no" } } };
+      const err = await call().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NotFound);
+      expect((err as NotFound).code).toBe(notFound);
+    });
+
+    it("surfaces a 501 as an ApiError with not_implemented", async () => {
+      server.state.lineage = {
+        status: 501,
+        body: { error: { code: "not_implemented", message: "no lineage here" } },
+      };
+      const err = await call().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).code).toBe("not_implemented");
+      expect((err as ApiError).httpStatus).toBe(501);
+    });
+  });
+
+  it("getAssetLineageSources sends slot_ref alone by default", async () => {
+    server.state.lineage = { status: 200, body: { groups: [], truncated: false } };
+    await low.getAssetLineageSources("asset_1", "a+b/c=&d");
+    expect([...(server.state.lineageLastUrl?.searchParams ?? [])]).toEqual([
+      ["slot_ref", "a+b/c=&d"],
+    ]);
+  });
+
+  it("getAssetLineageSources sends cursor and limit when given", async () => {
+    server.state.lineage = { status: 200, body: { groups: [], truncated: false } };
+    await low.getAssetLineageSources("asset_1", "slot", { cursor: "c+=", limit: 25 });
+    expect(Object.fromEntries(server.state.lineageLastUrl?.searchParams ?? [])).toEqual({
+      slot_ref: "slot",
+      cursor: "c+=",
+      limit: "25",
+    });
+  });
+
+  it.each([".", "..", ""])("lineage reads reject the id %j without a request", async (id) => {
+    await expect(low.getAssetLineage(id)).rejects.toBeInstanceOf(TypeError);
+    await expect(low.getAssetLineageSources(id, "slot")).rejects.toBeInstanceOf(TypeError);
+    await expect(low.getJobInputs(id)).rejects.toBeInstanceOf(TypeError);
+    expect(server.state.lineageLastUrl).toBeNull();
+  });
+
+  it("lineage reads honor a per-call timeoutMs", async () => {
+    const hang: typeof fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    const slow = new ComfyLow(server.baseUrl, undefined, { fetch: hang });
+    const options = { timeoutMs: 10 };
+    for (const read of [
+      slow.getAssetLineage("a", options),
+      slow.getAssetLineageSources("a", "slot", options),
+      slow.getJobInputs("j", options),
+    ]) {
+      await expect(read).rejects.toMatchObject({ name: "TimeoutError" });
+    }
+  }, 2000);
+
   // -- getJobLogs ---------------------------------------------------------
 
   const LOGS = {

@@ -163,7 +163,7 @@ export class Job {
     return toDate(this.model.completed_at);
   }
 
-  /** Retention deadline — after this the job and its outputs are gone. A platform property, not an API constant. */
+  /** Output content may stop being served after this; the job record stays. A platform property, not an API constant. */
   get expiresAt(): Date {
     return requireDate(this.model.expires_at, "expires_at", this.model.id);
   }
@@ -300,9 +300,10 @@ export class Job {
    *
    * `format` tells you which shape you got: `"api"` is the executed graph,
    * with frontend-only constructs (Note nodes, Get/Set) already resolved
-   * away. `"save"` is the authoring workflow at the version the job ran,
-   * un-mangled — only returned for a job that pinned a workflow version; a
-   * job submitted through this SDK today always gets `"api"`.
+   * away. `"save"` is the saved authoring workflow at the version the job
+   * named — only returned when Comfy Cloud verified the submitted canvas
+   * against it and the caller can still read it; a job submitted through this
+   * SDK today always gets `"api"`.
    */
   async getWorkflow(signal?: AbortSignal): Promise<JobWorkflowResult> {
     return translate(() => this.low.getJobWorkflow(this.model.id, { signal }));

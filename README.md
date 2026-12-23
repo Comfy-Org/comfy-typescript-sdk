@@ -862,7 +862,7 @@ that fetches by URL, e.g. an image-to-image model behind Comfy Router — see
 A committed asset also exposes `jobId` — the ID of the job that produced it,
 `undefined` for an asset no job produced, such as a fresh upload (an upload
 whose file path and bytes match an existing job output resolves to that output
-and carries its job) — and `expiresAt`, its retention deadline (`undefined` if it never expires).
+and carries its job) — and `expiresAt`, when its content may stop being served (`undefined` if it never expires).
 Delete one with `asset.delete()` on a handle you already hold (throws if the
 handle was never committed — there's nothing to delete yet), or
 `client.assets.delete(id)` to delete by UUID without fetching first. Deleting
@@ -994,7 +994,7 @@ A `Job` handle reads whatever state it currently holds — nothing re-fetches im
 | `job.createdAt`       | `Date`                                        | When the server accepted the job                                                                                 |
 | `job.startedAt`       | `Date \| null`                                | When it started executing; `null` while still queued                                                             |
 | `job.completedAt`     | `Date \| null`                                | When it reached a terminal state; `null` before it did                                                           |
-| `job.expiresAt`       | `Date`                                        | Retention deadline — after this the job and its outputs are gone                                                 |
+| `job.expiresAt`       | `Date`                                        | Output content may stop being served after this; the job record stays                                            |
 | `job.progress`        | `Progress \| null`                            | Latest progress snapshot the handle holds (see the caveat below)                                                 |
 | `job.queuePosition`   | `number \| null`                              | Place in the queue as of the state the handle holds                                                              |
 | `job.metrics`         | `Record<string, number \| null> \| undefined` | Per-run measurements (`queue_ms`, `execution_ms`, …); `undefined` on a surface that reports none                 |
@@ -1146,14 +1146,14 @@ controls per-request:
 
 - `"api"` — the executed graph: frontend-only constructs (Note nodes,
   Get/Set) are already resolved away.
-- `"save"` — the authoring workflow at the version the job ran, canvas
-  layout and editor-only nodes intact. Only returned for a job pinned to a
-  specific workflow version.
+- `"save"` — the saved authoring workflow at the version the job named, canvas
+  layout and editor-only nodes intact. Only returned when Comfy Cloud checked
+  that the canvas submitted with the job matched that version, and the caller
+  can still read it.
 
 Jobs submitted through this SDK always get `"api"` today, since v2
-submission has no version-pinning fields yet. It 404s for an unknown ID, a job that
-is not yours, a job past retention, or a job whose workflow the server no
-longer holds.
+submission has no version-pinning fields yet. It 404s for an unknown ID or a job
+that is not yours; `expires_at` passing does not end it.
 
 ## What a job printed
 
@@ -1179,8 +1179,8 @@ answers `null` for every job. Read it after a terminal status; a `null` read
 after that is final. The SDK follows
 the job's own `urls.logs` link and returns `null` without a request when the
 server offers none, which is a surface saying it captures no logs for any job.
-It 404s under the same conditions `client.jobs.get()` does: unknown, not yours,
-or past retention.
+It 404s under the same conditions `client.jobs.get()` does: unknown or not
+yours.
 
 ## Typed errors
 
@@ -1383,6 +1383,21 @@ the `ComfyError` hierarchy that catches them today.
   access, unbuffered streaming bodies (for SSE and range downloads), a
   streaming multipart upload body, and per-request `AbortSignal`/timeout.
   Use this directly if you need lower-level control.
+
+The lineage reads (where an asset came from) are on `ComfyLow` only:
+
+- `getAssetLineage(assetId)`: the asset, its producing job and that job's
+  inputs, one step back.
+- `getAssetLineageSources(assetId, slotRef, { cursor, limit })`: pages the
+  possible sources of one input slot; `slotRef` is the `slot_ref` from
+  `getAssetLineage`.
+- `getJobInputs(jobId)`: a job's recorded inputs and where each came from.
+  It takes a job ID, not a job link.
+
+Lineage is Comfy Cloud only and enabled per workspace. Where it is not enabled
+these answer `404` (`NotFound`), the same as an unknown asset or job.
+Self-hosted servers and deployments answer `501` (an `ApiError` with code
+`not_implemented`); older self-hosted versions answer `404`.
 
 The generated part of `low` (`src/low/generated/*`) is produced by
 [`@hey-api/openapi-ts`](https://heyapi.dev) from `spec/openapi.yaml`, a

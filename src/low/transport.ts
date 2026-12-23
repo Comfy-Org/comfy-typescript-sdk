@@ -33,7 +33,10 @@ import { errorFromEnvelope } from "./errors.js";
 import type {
   Asset,
   AssetFromHashData,
+  AssetLineageResponse,
+  AssetLineageSourcesResponse,
   Job,
+  JobInputsResponse,
   JobList,
   JobLogs,
   JobMetadata,
@@ -143,10 +146,10 @@ export interface AssetContentUrl {
 
 /**
  * `"api"` — the executed graph; API-format, so frontend-only constructs
- * (Note nodes, Get/Set) are already resolved away. `"save"` — the authoring
- * workflow at the version the job ran, un-mangled; only present for a job
- * that pinned a workflow version (a job submitted through this SDK today
- * always gets `"api"`).
+ * (Note nodes, Get/Set) are already resolved away. `"save"` — the saved
+ * authoring workflow at the version the job named; returned only when Comfy
+ * Cloud verified the submitted canvas against it and the caller can still read
+ * it (a job submitted through this SDK today always gets `"api"`).
  */
 export type JobWorkflowFormat = JobWorkflowResponse["format"];
 
@@ -596,6 +599,59 @@ export class ComfyLow {
     await this.parseOrRaise<void>(response, [204]);
   }
 
+  // -- lineage --------------------------------------------------------------
+
+  /**
+   * `GET /api/v2/assets/{id}/lineage` — the asset, its producing job and that
+   * job's inputs, one step back.
+   *
+   * Lineage is Comfy Cloud only and enabled per workspace: where it is not
+   * enabled this is a `NotFound`, the same as for an unknown asset.
+   * Self-hosted servers and deployments answer `501` (`not_implemented`);
+   * older self-hosted versions answer `404`.
+   * Enum-like fields are open, so tolerate unknown values.
+   */
+  async getAssetLineage(
+    assetId: string,
+    options: { signal?: AbortSignal; timeoutMs?: number | null } = {},
+  ): Promise<AssetLineageResponse> {
+    const path = `/assets/${pathSegment(assetId, "assetId", "asset")}/lineage`;
+    const response = await this.request("GET", path, {
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
+    return this.parseOrRaise<AssetLineageResponse>(response, [200]);
+  }
+
+  /**
+   * `GET /api/v2/assets/{id}/lineage/sources` — one page of the records an
+   * input slot may have come from. `slotRef` is the `slot_ref` that
+   * {@link getAssetLineage} returned for the slot. Pass the previous page's
+   * `next_cursor` as `cursor`; `limit` above 50 is read as 50.
+   * A bad `slotRef` is a `404` `job_not_found`. Availability is as for
+   * {@link getAssetLineage}.
+   */
+  async getAssetLineageSources(
+    assetId: string,
+    slotRef: string,
+    options: {
+      cursor?: string;
+      limit?: number;
+      signal?: AbortSignal;
+      timeoutMs?: number | null;
+    } = {},
+  ): Promise<AssetLineageSourcesResponse> {
+    const query = new URLSearchParams({ slot_ref: slotRef });
+    if (options.cursor !== undefined) query.set("cursor", options.cursor);
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    const path = `/assets/${pathSegment(assetId, "assetId", "asset")}/lineage/sources`;
+    const response = await this.request("GET", `${path}?${query.toString()}`, {
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
+    return this.parseOrRaise<AssetLineageSourcesResponse>(response, [200]);
+  }
+
   // -- jobs -----------------------------------------------------------------
 
   /**
@@ -678,6 +734,23 @@ export class ComfyLow {
       signal: options.signal,
     });
     return this.parseOrRaise<JobWorkflowResult>(response, [200]);
+  }
+
+  /**
+   * `GET /api/v2/jobs/{id}/inputs` — the job's recorded inputs and where each
+   * came from. Availability is as for {@link getAssetLineage}, with an unknown
+   * job as the `404`.
+   */
+  async getJobInputs(
+    jobId: string,
+    options: { signal?: AbortSignal; timeoutMs?: number | null } = {},
+  ): Promise<JobInputsResponse> {
+    const path = `/jobs/${pathSegment(jobId, "jobId", "job")}/inputs`;
+    const response = await this.request("GET", path, {
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
+    return this.parseOrRaise<JobInputsResponse>(response, [200]);
   }
 
   /**
@@ -843,10 +916,13 @@ export const OPERATION_IDS = [
   "getAsset",
   "deleteAsset",
   "getAssetContent",
+  "getAssetLineage",
+  "getAssetLineageSources",
   "postJobs",
   "listJobs",
   "getJob",
   "getJobWorkflow",
+  "getJobInputs",
   "getJobLogs",
   "getJobEvents",
   "cancelJob",
@@ -860,10 +936,13 @@ export const OPERATION_METHODS: Record<(typeof OPERATION_IDS)[number], keyof Com
   getAsset: "getAsset",
   deleteAsset: "deleteAsset",
   getAssetContent: "getAssetContent",
+  getAssetLineage: "getAssetLineage",
+  getAssetLineageSources: "getAssetLineageSources",
   postJobs: "postJobs",
   listJobs: "listJobs",
   getJob: "getJob",
   getJobWorkflow: "getJobWorkflow",
+  getJobInputs: "getJobInputs",
   getJobLogs: "getJobLogs",
   getJobEvents: "getJobEvents",
   cancelJob: "cancelJob",

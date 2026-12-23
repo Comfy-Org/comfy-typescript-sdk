@@ -207,7 +207,7 @@ export class Asset {
     return this.jobIdValue;
   }
 
-  /** Retention deadline for this asset, or `undefined` if it does not expire (or before commit). */
+  /** When this asset's content may stop being served, or `undefined` if it does not expire (or before commit). */
   get expiresAt(): string | undefined {
     return this.expiresAtValue;
   }
@@ -386,8 +386,8 @@ export class Asset {
    * there is no expiry to read — always on a self-hosted backend, and also
    * for a signed URL in a format this SDK does not parse — so treat `null`
    * as "unknown", not "never expires". It is unrelated to this handle's
-   * {@link Asset.expiresAt} getter, which is the asset's *retention*
-   * deadline as an ISO string.
+   * {@link Asset.expiresAt} getter, which says when the asset's *content* may
+   * stop being served, as an ISO string.
    */
   async getDownloadUrl(signal?: AbortSignal): Promise<{ url: string; expiresAt: Date | null }> {
     const assetId = await this.commit(signal);

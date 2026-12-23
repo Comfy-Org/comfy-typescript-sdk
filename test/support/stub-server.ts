@@ -155,7 +155,7 @@ export interface ServerState {
    * captures no logs at all, so a client should not spend a request. */
   jobUrlsIncludeLogs: boolean;
   /** When true, `GET /jobs/{id}/logs` 404s with `job_not_found` — the job
-   * itself is unknown, not yours, or past retention. */
+   * itself is unknown or not yours. */
   jobLogsGone: boolean;
   /**
    * Shallow-merged over the `GET /jobs/{id}` body, so a test can serve the
@@ -176,6 +176,9 @@ export interface ServerState {
   /** The exact request path of the last `GET .../jobs/{id}/logs`, so a test
    * can prove a supplied `urls.logs` link was followed rather than rebuilt. */
   jobLogsLastPath: string | null;
+  /** Answer for the three lineage reads; `null` (the default) is a 404. */
+  lineage: { status: number; body: unknown } | null;
+  lineageLastUrl: URL | null;
   /** Asset ids already deleted — GET/DELETE for these 404 asset_not_found,
    * matching the real server treating a repeat delete as "gone". */
   deletedAssets: Set<string>;
@@ -266,6 +269,8 @@ function defaultState(): ServerState {
     sseErrorFrameCode: null,
     jobLogsCount: 0,
     jobLogsLastPath: null,
+    lineage: null,
+    lineageLastUrl: null,
     deletedAssets: new Set(),
     deleteInUseAssetId: null,
     uploadCount: 0,
@@ -474,6 +479,12 @@ export class StubServer {
       m = /^\/api\/v2\/jobs\/([^/]+)\/events$/.exec(path);
       if (m) {
         this.serveEvents(res);
+        return;
+      }
+      if (/^\/api\/v2\/(assets\/[^/]+\/lineage(\/sources)?|jobs\/[^/]+\/inputs)$/.test(path)) {
+        state.lineageLastUrl = url;
+        if (state.lineage === null) sendError(res, 404, "not_found");
+        else sendJson(res, state.lineage.status, state.lineage.body);
         return;
       }
       m = /^\/api\/v2\/jobs\/([^/]+)\/workflow$/.exec(path);
