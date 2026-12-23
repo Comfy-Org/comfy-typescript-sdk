@@ -1384,6 +1384,20 @@ the `ComfyError` hierarchy that catches them today.
   streaming multipart upload body, and per-request `AbortSignal`/timeout.
   Use this directly if you need lower-level control.
 
+The lineage reads (where an asset came from) are on `ComfyLow` only:
+
+- `getAssetLineage(assetId)`: the asset, its producing job and that job's
+  inputs, one step back.
+- `getAssetLineageSources(assetId, slotRef, { cursor, limit })`: pages the
+  possible sources of one input slot; `slotRef` is the `slot_ref` from
+  `getAssetLineage`.
+- `getJobInputs(jobId)`: a job's recorded inputs and where each came from.
+
+Lineage is Comfy Cloud only and enabled per workspace. Where it is not enabled
+these answer `404` (`NotFound`), the same as an unknown asset or job.
+Self-hosted servers and deployments answer `501` (an `ApiError` with code
+`not_implemented`).
+
 The generated part of `low` (`src/low/generated/*`) is produced by
 [`@hey-api/openapi-ts`](https://heyapi.dev) from `spec/openapi.yaml`, a
 vendored, filtered copy of the canonical Comfy API v2 contract (see

@@ -11,6 +11,14 @@ remain the authoritative record for those versions.
 
 ## [Unreleased]
 
+### Added
+
+- `ComfyLow.getAssetLineage`, `getAssetLineageSources` and `getJobInputs` in
+  `@comfyorg/sdk/low`, for reading where an asset or a job's inputs came from.
+  Lineage is Comfy Cloud only and enabled per workspace: the calls raise
+  `NotFound` where it is not enabled, and self-hosted servers and deployments
+  answer `501` (`not_implemented`).
+
 ## [0.8.0] - 2026-12-18
 
 ### Added

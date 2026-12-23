@@ -40,11 +40,117 @@ export const zJobLogs = z.object({
  */
 export const zJobWorkflowResponse = z.object({
     workflow: z.record(z.string(), z.unknown()),
-    format: z.enum(['save', 'api'])
+    format: z.enum(['save', 'api']),
+    cloud_workflow_id: z.string().nullish(),
+    workflow_version_id: z.string().nullish(),
+    pin: z.string().nullish(),
+    forked_from_workflow_id: z.string().nullish(),
+    forked_from_version_id: z.string().nullish(),
+    stored_graph: z.string().nullish(),
+    run_canvas: z.record(z.string(), z.unknown()).nullish()
+});
+
+export const zLineageSource = z.object({
+    asset_id: z.uuid(),
+    job_id: z.uuid().nullable()
+});
+
+/**
+ * Set when the file was made by editing another file; `sources` then match that file.
+ */
+export const zLineageEdit = z.object({
+    via: z.string(),
+    claimed: z.boolean()
+}).nullable();
+
+/**
+ * Copies of the same file with the same owner, sources and edit ("N copies of the same upload"). Carries no owner id.
+ */
+export const zLineageGroup = z.object({
+    count: z.int(),
+    asset_ids: z.array(z.uuid()),
+    sources: z.array(zLineageSource),
+    sources_truncated: z.boolean(),
+    edit: zLineageEdit
+});
+
+/**
+ * One input slot. When `state` is `unavailable`, `via`, `match`, `digest` and `asset_id` are null and `groups` is empty, so missing and restricted look the same.
+ */
+export const zLineageInput = z.object({
+    node_id: z.string(),
+    slot: z.string(),
+    item_index: z.int(),
+    state: z.string(),
+    via: z.string().nullable(),
+    match: z.string().nullable(),
+    digest: z.string().nullable(),
+    asset_id: z.uuid().nullable(),
+    reason: z.string().nullable(),
+    groups: z.array(zLineageGroup),
+    truncated: z.boolean(),
+    slot_ref: z.string().nullable()
+});
+
+/**
+ * The saved workflow the job ran from, as checked at submit. Null when the job has no capture. When the caller cannot read the linked saved workflow, or it was deleted, every field is null, `pin` included. A job linked to no saved workflow returns only `pin: none` set.
+ */
+export const zLineageCapture = z.object({
+    cloud_workflow_id: z.string().nullable(),
+    workflow_version_id: z.string().nullable(),
+    workflow_name: z.string().nullable(),
+    version: z.int().nullable(),
+    pin: z.string().nullable(),
+    forked_from_workflow_id: z.string().nullable(),
+    forked_from_version_id: z.string().nullable()
+}).nullable();
+
+/**
+ * A job's inputs as the caller sees them.
+ */
+export const zJobInputsResponse = z.object({
+    inputs_recorded: z.boolean(),
+    inputs_complete: z.boolean(),
+    stored_graph: z.string().nullable(),
+    inputs: z.array(zLineageInput)
+});
+
+/**
+ * An asset's lineage, one step back. With `job: null`, `capture` is null, `inputs` is empty, `inputs_recorded` and `inputs_complete` are false and `stored_graph` is null.
+ */
+export const zAssetLineageResponse = z.object({
+    asset: z.object({
+        id: z.uuid(),
+        hash: z.string().nullable(),
+        edit: zLineageEdit,
+        sources: z.array(zLineageSource).nullable(),
+        sources_truncated: z.boolean()
+    }),
+    job: z.object({
+        id: z.uuid(),
+        create_time: z.iso.datetime(),
+        status: z.string(),
+        run_by: z.object({
+            id: z.string(),
+            name: z.string()
+        }).nullable()
+    }).nullable(),
+    capture: zLineageCapture,
+    inputs_recorded: z.boolean(),
+    inputs_complete: z.boolean(),
+    stored_graph: z.string().nullable(),
+    inputs: z.array(zLineageInput)
+});
+
+export const zAssetLineageSourcesResponse = z.object({
+    groups: z.array(zLineageGroup),
+    truncated: z.boolean(),
+    next_cursor: z.string().optional()
 });
 
 /**
  * Lifecycle: queued → running → succeeded | failed | expired;
+ * a job sent to a deployment stays queued until a worker has it;
  * a cancel request, or the deletion of the deployment the job is running
  * on, moves running → canceling → canceled.
  * Terminal states: succeeded, canceled, failed, expired.
@@ -117,7 +223,7 @@ export const zOutputType = z.enum([
 ]);
 
 /**
- * A committed job output. Outputs are assets: `id` is the asset UUID, retrievable via GET /api/v2/assets/{id} for as long as the job is retained. `hash` is lazily computed and may be null on the retrieval hot path.
+ * A committed job output. Outputs are assets: `id` is the asset UUID, retrievable via GET /api/v2/assets/{id}; its content may stop being served at `expires_at`, and where a serverless deployment sweeps expired assets the record is deleted with it. `hash` is lazily computed and may be null on the retrieval hot path.
  */
 export const zOutput = z.object({
     node_id: z.string(),
@@ -133,7 +239,7 @@ export const zOutput = z.object({
 });
 
 /**
- * One problem found with a node. `type` is the code for it: ComfyUI's (for example `value_not_in_list`, `value_bigger_than_max`, `dependency_cycle`), or one of the gateway's, sent where its submit checks are switched on: `unknown_node_class` (a node class the deployment's build does not contain), `waits_for_browser` (a node the workflow would run whose class waits for a browser tab to answer while the job runs, which a deployment never has), `invalid_node` (the node is not a JSON object), `invalid_inputs` (its `inputs` is present but not an object, refused only where the deployment's ComfyUI would fail such a node anyway, so no workflow that runs today is refused), or `invalid_class_type` (its `class_type` is missing or is not a non-empty string). ComfyUI's `missing_node_type` means the same as `unknown_node_class`, found after dispatch rather than at submit. For either, `message` ends naming the node pack that provides the class where the Comfy node registry knows one. `details` usually starts with the input it is about.
+ * One problem found with a node. `type` is the code for it: ComfyUI's (for example `value_not_in_list`, `value_bigger_than_max`, `dependency_cycle`), or one of the gateway's. The gateway always sends `model_not_allowed`: a node the workflow would run loads a model from the workspace's library that the deployment's Release model policy does not allow, because the build runs only the models it allows and this one is not among them, or because the policy blocks it; add the model to the build to use it. Where its submit checks are switched on, it also sends `unknown_node_class` (a node class the deployment's build does not contain), `waits_for_browser` (a node the workflow would run whose class waits for a browser tab to answer while the job runs, which a deployment never has), `invalid_node` (the node is not a JSON object), `invalid_inputs` (its `inputs` is present but not an object, refused only where the deployment's ComfyUI would fail such a node anyway, so no workflow that runs today is refused), or `invalid_class_type` (its `class_type` is missing or is not a non-empty string). ComfyUI's `missing_node_type` means the same as `unknown_node_class`, found after dispatch rather than at submit. For either, `message` ends naming the node pack that provides the class where the Comfy node registry knows one. `details` usually starts with the input it is about.
  */
 export const zJobNodeErrorReason = z.object({
     type: z.string(),
@@ -163,7 +269,7 @@ export const zJobError = z.object({
 });
 
 /**
- * One execution of a workflow. Durable from creation until `expires_at`; `outputs` populates incrementally during execution.
+ * One execution of a workflow. The record is durable from creation; output content may stop being served at `expires_at`. `outputs` populates incrementally during execution.
  */
 export const zJob = z.object({
     id: z.string(),
@@ -200,7 +306,8 @@ export const zJob = z.object({
  * but its GPU provider is not taking work on it yet; retry),
  * `deployment_lookup_unavailable` (503 + Retry-After, on any
  * operation: the deployment the address names could not be looked up
- * just now; nothing was done, so retry), `database_unavailable` (503 +
+ * just now, or, on a job submit, the model policy of its Release could
+ * not be read; nothing was done, so retry), `database_unavailable` (503 +
  * Retry-After, only on a job submit: the job could not be saved just
  * now and nothing was started, so retry), `auth_unavailable` (503 +
  * Retry-After, on any operation: the credential could not be checked
@@ -323,6 +430,30 @@ export const zGetAssetContentPath = z.object({
  */
 export const zGetAssetContentResponse = z.string();
 
+export const zGetAssetLineagePath = z.object({
+    id: z.string()
+});
+
+/**
+ * The asset's lineage.
+ */
+export const zGetAssetLineageResponse = zAssetLineageResponse;
+
+export const zGetAssetLineageSourcesPath = z.object({
+    id: z.string()
+});
+
+export const zGetAssetLineageSourcesQuery = z.object({
+    slot_ref: z.string(),
+    cursor: z.string().optional(),
+    limit: z.int().gte(1).optional()
+});
+
+/**
+ * One page of possible sources.
+ */
+export const zGetAssetLineageSourcesResponse = zAssetLineageSourcesResponse;
+
 export const zListJobsQuery = z.object({
     limit: z.int().gte(1).optional(),
     cursor: z.string().optional(),
@@ -371,6 +502,15 @@ export const zGetJobWorkflowPath = z.object({
  * The workflow graph.
  */
 export const zGetJobWorkflowResponse = zJobWorkflowResponse;
+
+export const zGetJobInputsPath = z.object({
+    id: z.string()
+});
+
+/**
+ * The job's inputs.
+ */
+export const zGetJobInputsResponse = zJobInputsResponse;
 
 export const zGetJobLogsPath = z.object({
     id: z.string()
