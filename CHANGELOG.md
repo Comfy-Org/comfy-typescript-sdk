@@ -11,6 +11,8 @@ remain the authoritative record for those versions.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
 ### Added
 
 - `ComfyLow.getAssetLineage`, `getAssetLineageSources` and `getJobInputs` in
@@ -918,7 +920,8 @@ First public release of the Comfy API v2 TypeScript SDK (`@comfyorg/sdk`).
   Cloud, and serverless: upload and dedup inputs, submit a workflow, follow it
   (poll or SSE), and download outputs. Requires Node >= 22.
 
-[Unreleased]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Comfy-Org/comfy-typescript-sdk/compare/v0.5.0...v0.6.0
