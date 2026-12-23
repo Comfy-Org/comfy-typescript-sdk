@@ -146,10 +146,10 @@ export interface AssetContentUrl {
 
 /**
  * `"api"` — the executed graph; API-format, so frontend-only constructs
- * (Note nodes, Get/Set) are already resolved away. `"save"` — the authoring
- * workflow at the version the job ran, un-mangled; only present for a job
- * that pinned a workflow version (a job submitted through this SDK today
- * always gets `"api"`).
+ * (Note nodes, Get/Set) are already resolved away. `"save"` — the saved
+ * authoring workflow at the version the job named; returned only when Comfy
+ * Cloud verified the submitted canvas against it and the caller can still read
+ * it (a job submitted through this SDK today always gets `"api"`).
  */
 export type JobWorkflowFormat = JobWorkflowResponse["format"];
 

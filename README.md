@@ -1146,14 +1146,14 @@ controls per-request:
 
 - `"api"` — the executed graph: frontend-only constructs (Note nodes,
   Get/Set) are already resolved away.
-- `"save"` — the authoring workflow at the version the job ran, canvas
-  layout and editor-only nodes intact. Only returned for a job pinned to a
-  specific workflow version.
+- `"save"` — the saved authoring workflow at the version the job named, canvas
+  layout and editor-only nodes intact. Only returned when Comfy Cloud checked
+  that the canvas submitted with the job matched that version, and the caller
+  can still read it.
 
 Jobs submitted through this SDK always get `"api"` today, since v2
-submission has no version-pinning fields yet. It 404s for an unknown ID, a job that
-is not yours, a job past retention, or a job whose workflow the server no
-longer holds.
+submission has no version-pinning fields yet. It 404s for an unknown ID or a job
+that is not yours; `expires_at` passing does not end it.
 
 ## What a job printed
 
