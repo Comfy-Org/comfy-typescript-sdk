@@ -107,8 +107,11 @@ import {
   Unauthorized,
 } from "./exceptions.js";
 import {
+  type CostEstimate,
   type DetachedRequest,
   type DetachingSubscribeOptions,
+  estimate,
+  type EstimateOptions,
   handle,
   isWaitEnded,
   type QueueUpdate,
@@ -885,6 +888,56 @@ export interface Models {
     input: Record<string, unknown>,
     options?: RunOptions,
   ): Promise<RunResult<TData>>;
+
+  /**
+   * Price `model` with `input` the way {@link Models.run} would price it, in
+   * US dollars, WITHOUT running it: nothing is dispatched to the provider and
+   * nothing is charged, whatever the quote says.
+   *
+   * ```ts
+   * const quote = await comfy.models.estimate("bfl/flux-2-pro", { prompt: "a cat" });
+   * if (quote.isExact) console.log(`$${quote.amount}`);
+   * else if (quote.isEstimated) console.log(`$${quote.minAmount}–$${quote.maxAmount}`);
+   * else if (quote.isFree) console.log("free");
+   * ```
+   *
+   * `input` is validated against the model's own input schema first, exactly
+   * as a default `run` call validates it, so a body the model would reject is
+   * the same `422` here as on `run` — and it is `routerErrors.InvalidInput`
+   * here too, since this method raises the SAME typed `routerErrors.*`
+   * hierarchy {@link Models.submit} does rather than `run`'s `ComfyError`
+   * mapping: the route runs nothing and reserves no `Idempotency-Key`, so
+   * there is nothing for a `ComfyError`'s replay machinery to key on, and a
+   * caller who already branches on `routerErrors.NotEnabled` for the queue
+   * gets the same class here.
+   *
+   * **It is a LIST-PRICE ESTIMATE, never the final charge, and never a price
+   * lock.** It is priced at the rates in force when Router answers
+   * (`pricingAsOf`), and a `run` of the same input is charged at the rates in
+   * force when IT is rated — which can differ. It does not reflect contract
+   * rates either: a workspace with negotiated pricing is quoted the list
+   * price here and still charged its own contract rate. See
+   * {@link CostEstimate} for what each `source` carries, and read `isExact`
+   * / `isEstimated` / `isFree` / `isUnknown` rather than `source` itself.
+   * **An ABSENT `amount` never means free** — only `isFree` does, and then
+   * `amount` is the contract's `"0"`.
+   *
+   * A `403` here can mean either of two unrelated things, and the contract
+   * says to read `detail` to tell them apart: estimates switched off for this
+   * deployment (`routerErrors.NotEnabled`, with Router's own `detail`), or a
+   * model Router cannot run yet at all (`routerErrors.NotEnabled` again, with
+   * the run route's own `detail` for that case). Neither is retried.
+   *
+   * Safe to retry on a transport failure or a 5xx without a second thought:
+   * since nothing is dispatched, a retried estimate cannot price — or
+   * bill — the same call twice, which is also why it sends no
+   * `Idempotency-Key` at all.
+   */
+  estimate(
+    model: string,
+    input: Record<string, unknown>,
+    options?: EstimateOptions,
+  ): Promise<CostEstimate>;
   schema<TDocument = unknown>(
     model: string,
     options?: SchemaOptions,
@@ -2857,6 +2910,7 @@ function list(options: ListOptions = {}): ModelList {
  */
 export const models: Models = Object.freeze({
   run,
+  estimate,
   schema,
   list,
   submit,

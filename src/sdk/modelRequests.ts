@@ -404,11 +404,46 @@ export interface CostEstimate {
    */
   reason: string | null;
   /**
+   * Non-blocking notes about how this request's inputs combine — a setting
+   * conflict, an input folded into another — that never change the response
+   * status and never repeat a value the request sent. `null` when the
+   * response named none, which is the common case: the contract omits this
+   * array both when there is nothing to say and when the check itself is
+   * off, so absence is not a statement that the inputs are free of notes.
+   *
+   * Only {@link Models.estimate}'s own response sets this today: the contract
+   * carries `warnings` as a field of `RouterCostEstimate` itself there, while
+   * a queued {@link Models.submit} admission reports warnings as a sibling of
+   * its `estimate` object rather than inside it, so a submit's quote (read
+   * through this same parser) never populates this field — read
+   * `handle.get()`'s own disclosure for that surface once it carries one.
+   */
+  warnings: readonly RouterWarning[] | null;
+  /**
    * The decoded `estimate` object, unmodified — the escape hatch for a field
    * this interface does not model yet. A frozen copy, not the response body
    * itself.
    */
   raw: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * One non-blocking note about a request that was accepted — the camelCase of
+ * the contract's `RouterWarning`. It never changes the response status and
+ * never repeats a value the request sent.
+ */
+export interface RouterWarning {
+  /**
+   * A stable reason code (`setting_conflict`, `inputs_conflict`,
+   * `too_few_items`, ...), verbatim. An open string: new codes can be added
+   * server side, so treat one this release does not recognise as a generic
+   * warning rather than refusing it.
+   */
+  readonly code: string;
+  /** The request field this note is about, as a path such as `body.duration`. */
+  readonly field: string;
+  /** Human-readable explanation. Do not parse it. */
+  readonly message: string;
 }
 
 /** Options accepted by {@link Models.submit}. */
@@ -574,6 +609,23 @@ function text(value: unknown): string | null {
 
 /** A Router dollar figure: `"0.04"`, `"12"` — digits, an optional fraction, nothing else. */
 const DOLLARS = /^\d+(?:\.\d+)?$/;
+
+/**
+ * Parse one `RouterWarning` entry, keeping it only if all three required
+ * fields are present, non-blank strings — the same rule {@link parseDetailEntry}
+ * in `./routerErrors.ts` applies to a validation failure: a warning with no
+ * `message` is worse than no warning at all. A malformed entry is DROPPED
+ * rather than failing the whole `warnings` array, since the array itself is
+ * advisory and one bad entry should not cost a caller every other note.
+ */
+function parseWarningEntry(raw: unknown): RouterWarning | null {
+  if (!isRecord(raw)) return null;
+  const code = text(raw.code);
+  const field = text(raw.field);
+  const message = text(raw.message);
+  if (code === null || field === null || message === null) return null;
+  return Object.freeze({ code, field, message });
+}
 
 /**
  * Compare two {@link DOLLARS} figures exactly: negative, zero or positive as
@@ -784,6 +836,18 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
   const minAmountCents = optionalNumber(value.min_amount_cents);
   const maxAmountCents = optionalNumber(value.max_amount_cents);
   const credits = optionalNumber(value.credits);
+  // `undefined` here means "present but not an array", which makes the whole
+  // quote malformed, same as every other optional field above; an array
+  // present is parsed entry by entry, and a malformed ENTRY is dropped rather
+  // than failing the quote (see `parseWarningEntry`).
+  const warnings: readonly RouterWarning[] | null | undefined =
+    value.warnings === undefined || value.warnings === null
+      ? null
+      : Array.isArray(value.warnings)
+        ? Object.freeze(
+            value.warnings.map(parseWarningEntry).filter((w): w is RouterWarning => w !== null),
+          )
+        : undefined;
   if (
     amount === undefined ||
     minAmount === undefined ||
@@ -792,7 +856,8 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
     amountCents === undefined ||
     minAmountCents === undefined ||
     maxAmountCents === undefined ||
-    credits === undefined
+    credits === undefined ||
+    warnings === undefined
   ) {
     return null;
   }
@@ -855,6 +920,7 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
     maxAmountCents,
     credits,
     reason,
+    warnings,
     // A copy, so freezing it does not freeze the caller's decoded body and
     // nothing holding the estimate can change what it reports. Every field the
     // contract declares is a scalar, so one level is the whole object.
@@ -2155,4 +2221,111 @@ export function handle<TData = unknown>(model: string, requestId: string): Reque
   parseModelId(model, "handle");
   parseRequestId(requestId, "handle");
   return new RequestHandle<TData>(model, requestId);
+}
+
+/**
+ * Route `comfy.models.estimate` posts to — Router's pre-run cost-estimate
+ * endpoint. Pinned against the vendored contract's `estimateRouterModelCost`
+ * path in `router-spec-contract.test.ts`, the same way `RUN_ROUTE_TEMPLATE` is
+ * pinned against `runRouterModel`: a sync that moves this route should
+ * redden that test rather than leaving `estimate` posting into a 404.
+ */
+export const ESTIMATE_ROUTE_TEMPLATE = "/v2/models/{provider}/{model}/estimate";
+
+/**
+ * Default deadline for one {@link Models.estimate} call, in milliseconds.
+ *
+ * Nothing here waits on a generation — the route prices the body without
+ * dispatching it, and nothing is charged — so it is sized like
+ * {@link DEFAULT_SUBMIT_TIMEOUT_MS} rather than {@link DEFAULT_RUN_TIMEOUT_MS}:
+ * long enough for an ordinary round trip, short enough that a broken
+ * connection does not park a caller who only asked for a price.
+ */
+export const DEFAULT_ESTIMATE_TIMEOUT_MS = 60_000;
+
+/** Options accepted by {@link Models.estimate}. */
+export interface EstimateOptions {
+  /**
+   * Abort the call. Honoured between retries as well as during one, the same
+   * as {@link SubmitOptions.signal}.
+   */
+  signal?: AbortSignal;
+  /**
+   * Per-call deadline in milliseconds, covering every attempt. Omit for
+   * {@link DEFAULT_ESTIMATE_TIMEOUT_MS}; pass `null` to disable it.
+   */
+  timeoutMs?: number | null;
+  /**
+   * Retry policy for this call. Omit for the defaults in `./retry.ts`
+   * (ordinary jittered backoff on a transport failure or a 5xx), or pass
+   * `false` for a single attempt.
+   *
+   * Safe to retry freely, unlike `run` or `submit`: the route only prices the
+   * body, it never dispatches it, so nothing is running and nothing is
+   * charged either way — a retried estimate cannot price or bill the same
+   * call twice. There is accordingly no `Idempotency-Key` on this call at
+   * all: the contract reserves none for it, so a resend is simply a fresh
+   * price request rather than a collect of one already in flight.
+   */
+  retry?: RetryOptions | false;
+  /**
+   * `model_provider` — price the body as Router would dispatch it to this
+   * alternate serving provider, instead of the model's own. Omitted, the
+   * quote is for the model's own provider: this route serves no call, so,
+   * unlike `run`, it has no dispatch-time provider choice of Router's own to
+   * quote instead.
+   */
+  modelProvider?: string;
+}
+
+/**
+ * Price `model` with `input` before running it, without running it.
+ *
+ * See {@link Models.estimate} in `./models.ts` for the documented surface.
+ */
+export async function estimate(
+  model: string,
+  input: Record<string, unknown>,
+  options: EstimateOptions = {},
+): Promise<CostEstimate> {
+  // Credentials and the model id first, same as `submit`: a process with
+  // neither should fail at the call site rather than on a round trip.
+  requireCredentials();
+  const id = parseModelId(model, "estimate");
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    throw new TypeError(
+      `models.estimate(model, input): input must be the model's native JSON input object, got ${
+        Array.isArray(input) ? "array" : String(input === null ? "null" : typeof input)
+      }`,
+    );
+  }
+  const url = new URL(`${resolveBaseUrl()}${fillRoute(ESTIMATE_ROUTE_TEMPLATE, id)}`);
+  if (options.modelProvider !== undefined) {
+    url.searchParams.set("model_provider", options.modelProvider);
+  }
+
+  const response = await send({
+    method: "POST",
+    url: url.toString(),
+    body: JSON.stringify(input),
+    // No `idempotencyKey`: the route reserves none, so `send` sends no
+    // `Idempotency-Key` header at all — see `EstimateOptions.retry`.
+    signal: options.signal,
+    budgetMs: options.timeoutMs === undefined ? DEFAULT_ESTIMATE_TIMEOUT_MS : options.timeoutMs,
+    retry: options.retry ?? {},
+    what: "estimate",
+  });
+  const body = decode(response, [200]);
+  const quote = costEstimateOf(body);
+  if (quote === null) {
+    // The one failure that is this SDK's own rather than the server's: a 200
+    // this SDK cannot read as a quote is reported as such rather than handed
+    // back as a fabricated zero-cost estimate.
+    throw invalidResponse(
+      `models.estimate("${model}") answered 200 with a body that is not a readable cost quote`,
+      response.headers.get(REQUEST_ID_HEADER),
+      response.status,
+    );
+  }
+  return quote;
 }

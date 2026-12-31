@@ -417,6 +417,8 @@ else if (estimate?.isFree) console.log("free");
 
 Read `isExact` / `isEstimated` / `isFree` / `isUnknown` rather than `source`: `source` is the server's open string, and a value this release does not recognise reads as unknown. An unknown quote's `reason` is `not_quotable`, `unpriced_model`, `byok` (your own provider key — Comfy bills nothing) or `pricing_unavailable` (transient; the run is still charged); read any other value as `not_quotable`. Dollar figures (`amount`, `minAmount`, `maxAmount`) are decimal **strings**, so nothing is rounded; the `*Cents` and `credits` figures are numbers for arithmetic, and `raw` is the object as sent. It is a quote, not the charge: not a price lock — the run is charged at the rates in force when it is rated (`pricingAsOf` says when the quote's rate card was read) — not your contract rate if your workspace has negotiated pricing, and not what a vendor-reported model is billed, which is the cost the vendor reports after the run. `estimate` is `null` when no quote is available: the server sent none, sent one this SDK could not read (the submit still succeeds), the submit was an idempotent replay (the original quote is not stored), or the handle was rebuilt with `comfy.models.handle`. **`null` never means free.**
 
+`warnings` carries non-blocking notes about how the inputs combine (a setting conflict, say) — each a `{ code, field, message }` — and is `null` when the server named none, which is the common case and not a statement that the inputs are free of notes. Today only `comfy.models.estimate`'s own response sets it; a queued submit's acceptance does not populate this field (see below).
+
 When a `model_provider` leg will drop native input fields it cannot express, the acceptance says so, and the handle carries it on `handle.droppedParams` — one entry per field and why, read exactly as `run` reads its own `X-Comfy-Router-Dropped-Params`. The queued status and result routes never carry it, so the result `handle.get()` and `comfy.models.subscribe` resolve to carries the acceptance's disclosure on its own `droppedParams`. It is `null` when nothing was said, including on a handle rebuilt with `comfy.models.handle`, and unlike `estimate` an idempotent replay still carries one — but it is the disclosure that submit response received, which Router may recompute on replay, so after a translator update it can differ from what the original submission was told.
 
 Rebuild a handle in another process from the two ids that address the request, with no call made:
@@ -454,6 +456,31 @@ Each `submit` **call** mints one fresh `Idempotency-Key`: two deliberate submits
 This surface is **gated server side**. A caller the queue is not switched on for is answered `403 not_enabled`, which arrives as `routerErrors.NotEnabled` — nothing about the request is wrong, and it is terminal, so it is not retried.
 
 > The queued methods raise `routerErrors.*` rather than the `ComfyError` family `run` maps its failures into. That difference is deliberate and matches the Python SDK: a queue failure is reported as an `error_type` inside a `200` body, where there is no HTTP status to classify and the bucket is the only thing there is.
+
+### `comfy.models.estimate(model, input)` — price it before running it
+
+```ts
+const quote = await comfy.models.estimate("bfl/flux-2-pro", { prompt: "a cat" });
+if (quote.isExact) console.log(`$${quote.amount}`);
+else if (quote.isEstimated) console.log(`$${quote.minAmount}–$${quote.maxAmount}`);
+else if (quote.isFree) console.log("free");
+```
+
+Prices the same request `run` would send — the same model id, the same native body — **without running it**: nothing is dispatched to the provider and nothing is charged, whatever the quote says. It resolves to a `CostEstimate`, the same shape `handle.estimate` already carries (see [`comfy.models.submit`](#comfymodelssubmitmodel-input--queue-it-collect-it-later) above), so both surfaces are read the same way.
+
+**It is a list-price estimate, not the final charge, and not a price lock.** It is priced at the rates in force when Router answers (`pricingAsOf`), and a `run` of the same input is charged at the rates in force when IT is rated — which can differ — and a workspace with negotiated pricing is quoted the list price here and still charged its own contract rate. Read `isExact` / `isEstimated` / `isFree` / `isUnknown` rather than `source`. **An absent `amount` never means free** — only `isFree` does, and then `amount` is `"0"`. `input` is validated against the model's own input schema first, exactly as a default `run` validates it, so a body the model would reject is the same `422` here as on `run`, and nothing is dispatched or charged for it.
+
+`model_provider` prices the body as Router would dispatch it to that alternate provider instead of the model's own — this route serves no call, so it takes no `strict_mode` or `fallback_provider` to go with it.
+
+```ts
+const quote = await comfy.models.estimate(
+  "bfl/flux-2-pro",
+  { prompt: "a cat" },
+  { modelProvider: "fal", timeoutMs: 10_000 },
+);
+```
+
+`estimate` raises the SAME typed `routerErrors.*` hierarchy [`submit`](#comfymodelssubmitmodel-input--queue-it-collect-it-later) does, not `run`'s `ComfyError` mapping: the route reserves no `Idempotency-Key` — there is nothing running to replay — so a resend is simply a fresh price request, and it is safe to retry freely on a transport failure or a 5xx without a second thought. A `403` can mean either of two unrelated things, both `routerErrors.NotEnabled`: estimates switched off for this deployment, or a model Router cannot run yet at all; read `detail` to tell them apart. Neither is retried.
 
 ### Image to image — upload an asset first
 
@@ -1251,7 +1278,7 @@ Model execution has its own error contract, and its own exception hierarchy to
 match. The queued surface (`comfy.models.submit` / `subscribe` and the handle
 they return) raises from this same hierarchy for every failure it reports,
 including the ones that arrive inside a `COMPLETED` body rather than on a
-status. Every failure carries a coarse, machine-readable `error_type` on the
+status, and so does `comfy.models.estimate`. Every failure carries a coarse, machine-readable `error_type` on the
 `X-Comfy-Error-Type` response header; this SDK turns that value into one class
 per bucket, all descending from `RouterError`. The Python SDK spells every one
 of these names identically, so a snippet transfers between the two languages
