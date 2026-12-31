@@ -484,6 +484,44 @@ describe("comfy.models.estimate", () => {
     });
   });
 
+  it("waits out the Retry-After a capacity 503 names before asking again", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const times: number[] = [];
+      server.state.respond = () => {
+        times.push(Date.now());
+        if (times.length === 1)
+          return {
+            status: 503,
+            headers: { "Retry-After": "1" },
+            errorType: "service_unavailable",
+            body: { detail: "busy" },
+          };
+        return { status: 200, body: { ...BASE, source: "exact", amount: "0.04" } };
+      };
+      const quote = await comfy.models.estimate(MODEL, {}, { retry: { baseDelayMs: 1 } });
+      expect(quote.isExact).toBe(true);
+      expect(times).toHaveLength(2);
+      expect(times[1] - times[0]).toBeGreaterThanOrEqual(900);
+    });
+  });
+
+  it("raises a capacity 503 at once when its Retry-After does not fit the deadline", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = () => ({
+        status: 503,
+        headers: { "Retry-After": "30" },
+        errorType: "service_unavailable",
+        body: { detail: "busy" },
+      });
+      await expect(
+        comfy.models.estimate(MODEL, {}, { timeoutMs: 5_000, retry: { baseDelayMs: 1 } }),
+      ).rejects.toBeInstanceOf(routerErrors.ServiceUnavailable);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
   it("enforces a timeoutMs under the queue's one-second request floor", async () => {
     await withRouterStub(async (server) => {
       useStub(server);
@@ -496,6 +534,9 @@ describe("comfy.models.estimate", () => {
         .catch((e: unknown) => e)) as ComfyError;
       expect(err).toBeInstanceOf(ComfyError);
       expect(err.code).toBe("request_timeout");
+      // Nothing is queued, so the message must not send the caller to the queue.
+      expect(err.message).toContain("models.estimate");
+      expect(err.message).not.toContain("queue");
     });
   });
 
@@ -899,12 +940,14 @@ describe("RequestHandle.estimate", () => {
     ]);
   });
 
-  it("is null for the whole quote when warnings is present but not an array", () => {
-    for (const warnings of ["not an array", {}, 7]) {
-      expect(
-        costEstimateOf({ ...BASE, source: "exact", amount: "0.04", warnings }),
-        JSON.stringify(warnings),
-      ).toBeNull();
+  it("keeps the quote, with null warnings, when warnings is present but not an array", () => {
+    for (const warnings of ["not an array", { code: "setting_conflict" }, 7]) {
+      const estimate = costEstimateOf({ ...BASE, source: "exact", amount: "0.04", warnings });
+      const label = JSON.stringify(warnings);
+      expect(estimate, label).toMatchObject({ isExact: true, amount: "0.04", warnings: null });
+      expect(estimate?.raw.warnings, label).toEqual(warnings);
+      expect(Object.isFrozen(estimate?.raw.warnings), label).toBe(true);
+      expect(Object.isFrozen(warnings), label).toBe(typeof warnings !== "object");
     }
   });
 

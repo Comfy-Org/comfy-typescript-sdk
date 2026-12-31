@@ -24,8 +24,9 @@ remain the authoritative record for those versions.
   only `isFree` does. `input` is validated against the model's own schema
   first, so a rejected body is the same `422` here as on `run`. It raises the
   same typed `routerErrors.*` hierarchy `submit` does, and takes no
-  `Idempotency-Key`: the route reserves none, so it is safe to retry freely
-  on a transport failure or a 5xx.
+  `Idempotency-Key`: the route reserves none, so it is safe to retry on
+  a transport failure or a 5xx. A `503` that names a `Retry-After` is retried
+  after that wait. An unreadable `warnings` never costs the caller the quote.
 
 ## [0.9.0] - 2026-12-22
 

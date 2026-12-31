@@ -698,6 +698,32 @@ describe("refusal subject wire names (spec/router-openapi.yaml)", () => {
     expect(at(properties, "blocking_budgets", "items", "$ref")).toBe(ref);
   });
 
+  it("reads the RouterWarning shape the contract declares, once it declares one", () => {
+    // `CostEstimate.warnings` is read ahead of the vendored contract, which
+    // does not declare it yet. Until a sync brings it there is nothing to
+    // compare, so this passes; from then on a renamed, added or no longer
+    // required field reddens here rather than having `parseWarningEntry` drop
+    // every note without a word.
+    const property = at(
+      doc,
+      "components",
+      "schemas",
+      "RouterCostEstimate",
+      "properties",
+      "warnings",
+    );
+    const schema = at(doc, "components", "schemas", "RouterWarning");
+    if (property === undefined && schema === undefined) return;
+    const hint = "update RouterWarning and parseWarningEntry in src/sdk/modelRequests.ts";
+    expect(at(property, "type"), hint).toBe("array");
+    expect(at(property, "items", "$ref"), hint).toBe("#/components/schemas/RouterWarning");
+    const types = Object.fromEntries(
+      entries(at(schema, "properties")).map(([name, value]) => [name, at(value, "type")]),
+    );
+    expect(types, hint).toEqual({ code: "string", field: "string", message: "string" });
+    expect(at(schema, "required"), hint).toEqual(["code", "field", "message"]);
+  });
+
   it("lists REFUSAL_SUBJECTS exactly as the contract's closed vocabulary", () => {
     const fromHeader = vocabulary(
       text(at(doc, "components", "headers", "RouterRefusalSubjectHeader", "description")),

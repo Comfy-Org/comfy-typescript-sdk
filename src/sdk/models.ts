@@ -928,10 +928,10 @@ export interface Models {
    * model Router cannot run yet at all (`routerErrors.NotEnabled` again, with
    * the run route's own `detail` for that case). Neither is retried.
    *
-   * Safe to retry on a transport failure or a 5xx without a second thought:
-   * since nothing is dispatched, a retried estimate cannot price — or
-   * bill — the same call twice, which is also why it sends no
-   * `Idempotency-Key` at all.
+   * Safe to retry on a transport failure or a 5xx: since nothing is
+   * dispatched, a retried estimate cannot price — or bill — the same call
+   * twice, which is also why it sends no `Idempotency-Key` at all. A `503`
+   * that names a `Retry-After` is retried after that wait, not sooner.
    */
   estimate(
     model: string,
