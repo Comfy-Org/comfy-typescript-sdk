@@ -36,6 +36,9 @@ export const ROUTER_SPEC_PATH = fileURLToPath(new URL("spec/router-openapi.yaml"
 /** Source of `RUN_ROUTE_TEMPLATE`. */
 export const MODELS_SOURCE_PATH = fileURLToPath(new URL("src/sdk/models.ts", ROOT));
 
+/** Source of `ESTIMATE_ROUTE_TEMPLATE`. */
+export const MODEL_REQUESTS_SOURCE_PATH = fileURLToPath(new URL("src/sdk/modelRequests.ts", ROOT));
+
 /** Source of `COMFY_ROUTER_BASE_URL`. */
 export const CREDENTIALS_SOURCE_PATH = fileURLToPath(new URL("src/sdk/credentials.ts", ROOT));
 
@@ -47,6 +50,9 @@ export const CATALOG_OPERATION_ID = "listRouterModels";
 
 /** The operation `comfy.models.schema` reads a model's OpenAPI document from. */
 export const SCHEMA_OPERATION_ID = "getRouterModelInputSchema";
+
+/** The operation `comfy.models.estimate` posts to. */
+export const ESTIMATE_OPERATION_ID = "estimateRouterModelCost";
 
 /** The HTTP methods an OpenAPI path item can carry an operation under. */
 const HTTP_METHODS = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
@@ -463,4 +469,13 @@ export async function readSuccessHeaderNames(operationId, specPath = ROUTER_SPEC
  */
 export async function readRouteTemplate(name, sourcePath = MODELS_SOURCE_PATH) {
   return readStringConstant(await readFile(sourcePath, "utf-8"), name, "src/sdk/models.ts");
+}
+
+/** `ESTIMATE_ROUTE_TEMPLATE` as `src/sdk/modelRequests.ts` declares it. */
+export async function readEstimateRouteTemplate(sourcePath = MODEL_REQUESTS_SOURCE_PATH) {
+  return readStringConstant(
+    await readFile(sourcePath, "utf-8"),
+    "ESTIMATE_ROUTE_TEMPLATE",
+    "src/sdk/modelRequests.ts",
+  );
 }

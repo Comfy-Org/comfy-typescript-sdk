@@ -522,6 +522,75 @@ describe("comfy.models.estimate", () => {
     });
   });
 
+  it("raises the 503, not a timeout, when waiting it out would leave no usable time", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      // The wait itself fits the deadline; the request after it would not.
+      server.state.respond = () => ({
+        status: 503,
+        headers: { "Retry-After": "1" },
+        errorType: "service_unavailable",
+        body: { detail: "busy" },
+      });
+      const err = (await comfy.models
+        .estimate(MODEL, {}, { timeoutMs: 1_500 })
+        .catch((e: unknown) => e)) as InstanceType<typeof routerErrors.ServiceUnavailable>;
+      expect(err).toBeInstanceOf(routerErrors.ServiceUnavailable);
+      expect(err.retryAfter).toBe(1);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("raises a 5xx, not a timeout, when its backoff would leave no usable time", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 500;
+      server.state.errorType = "internal_error";
+      server.state.body = { detail: "boom" };
+      await expect(
+        comfy.models.estimate(MODEL, {}, { timeoutMs: 900, retry: { baseDelayMs: 1 } }),
+      ).rejects.toBeInstanceOf(routerErrors.InternalError);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("rejects a spent deadline without sending, an earlier abort winning", async () => {
+    const fetchSpy = forbidNetwork();
+    config({ credentials: CREDENTIAL });
+    await expect(comfy.models.estimate(MODEL, {}, { timeoutMs: 0 })).rejects.toMatchObject({
+      code: "request_timeout",
+    });
+    const reason = new Error("caller stopped");
+    await expect(
+      comfy.models.estimate(MODEL, {}, { timeoutMs: 0, signal: AbortSignal.abort(reason) }),
+    ).rejects.toBe(reason);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("names the estimate, not a queue, when a 2xx is not a readable answer", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 202;
+      server.state.body = { ...BASE, source: "exact", amount: "0.04" };
+      const err = (await comfy.models.estimate(MODEL, {}).catch((e: unknown) => e)) as ComfyError;
+      expect(err.code).toBe("invalid_response");
+      expect(err.message).toContain("models.estimate");
+      expect(err.message).not.toContain("queue");
+    });
+  });
+
+  it("rejects with Forbidden, not NotEnabled, on a 403 forbidden", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 403;
+      server.state.errorType = "forbidden";
+      server.state.body = { detail: "no access to this model", error_type: "forbidden" };
+      const err = (await comfy.models.estimate(MODEL, {}).catch((e: unknown) => e)) as Error;
+      expect(err).toBeInstanceOf(routerErrors.Forbidden);
+      expect(err).not.toBeInstanceOf(routerErrors.NotEnabled);
+    });
+  });
+
   it("enforces a timeoutMs under the queue's one-second request floor", async () => {
     await withRouterStub(async (server) => {
       useStub(server);

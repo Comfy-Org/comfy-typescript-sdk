@@ -922,11 +922,11 @@ export interface Models {
    * **An ABSENT `amount` never means free** — only `isFree` does, and then
    * `amount` is the contract's `"0"`.
    *
-   * A `403` here can mean either of two unrelated things, and the contract
-   * says to read `detail` to tell them apart: estimates switched off for this
-   * deployment (`routerErrors.NotEnabled`, with Router's own `detail`), or a
-   * model Router cannot run yet at all (`routerErrors.NotEnabled` again, with
-   * the run route's own `detail` for that case). Neither is retried.
+   * A `403` here is not one condition. `routerErrors.NotEnabled` means either
+   * that estimates are switched off for this deployment or that Router cannot
+   * run this model yet; read `detail` to tell those two apart. A credential
+   * without access to the model is `routerErrors.Forbidden` instead, so handle
+   * both classes. None is retried.
    *
    * Safe to retry on a transport failure or a 5xx: since nothing is
    * dispatched, a retried estimate cannot price — or bill — the same call

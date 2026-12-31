@@ -480,7 +480,7 @@ const quote = await comfy.models.estimate(
 );
 ```
 
-`estimate` raises the SAME typed `routerErrors.*` hierarchy [`submit`](#comfymodelssubmitmodel-input--queue-it-collect-it-later) does, not `run`'s `ComfyError` mapping: the route reserves no `Idempotency-Key` — there is nothing running to replay — so a resend is simply a fresh price request, and it is safe to retry on a transport failure or a 5xx. The built-in retries do that for you, and wait out the `Retry-After` of a `503` that names one, or raise it when that wait does not fit the call's budget. A `403` can mean either of two unrelated things, both `routerErrors.NotEnabled`: estimates switched off for this deployment, or a model Router cannot run yet at all; read `detail` to tell them apart. Neither is retried.
+`estimate` raises the SAME typed `routerErrors.*` hierarchy [`submit`](#comfymodelssubmitmodel-input--queue-it-collect-it-later) does, not `run`'s `ComfyError` mapping: the route reserves no `Idempotency-Key` — there is nothing running to replay — so a resend is simply a fresh price request, and it is safe to retry on a transport failure or a 5xx. The built-in retries do that for you, and wait out the `Retry-After` of a `503` that names one, or raise it when that wait does not fit the call's budget. A retry that would leave less than a second of `timeoutMs` is not made, so you get the server's own failure rather than a timeout. A `403` is not one condition: `routerErrors.NotEnabled` means either that estimates are switched off for this deployment or that Router cannot run this model yet (read `detail` to tell them apart), while a credential without access to the model is `routerErrors.Forbidden`. None is retried.
 
 ### Image to image — upload an asset first
 

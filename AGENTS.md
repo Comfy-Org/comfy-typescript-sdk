@@ -51,13 +51,13 @@ regeneration cannot hide a moved route.
 
 ## 2. Spec-coupled hand-written code
 
-Seven hand-written things must be updated in lockstep when a vendored spec
+Eight hand-written things must be updated in lockstep when a vendored spec
 changes. Three are coupled to `spec/openapi.yaml` and fail
-`src/low/spec-coverage.test.ts`; the other four are coupled to
+`src/low/spec-coverage.test.ts`; the other five are coupled to
 `spec/router-openapi.yaml` and fail `src/sdk/router-spec-coverage.test.ts` and
-`src/sdk/router-spec-contract.test.ts` respectively. Only the route check and
-the collect check (fourth and sixth below) name the constant to fix; for the
-rest the failure message will not tell you this:
+`src/sdk/router-spec-contract.test.ts` respectively. Only the two
+route checks and the collect check (fourth, fifth and seventh below) name the
+constant to fix; for the rest the failure message will not tell you this:
 
 - **`src/low/transport.ts` — `OPERATION_IDS`.** Must equal, as a set, the
   `operationId` of every non-internal operation in `spec/openapi.yaml`. A spec
@@ -91,6 +91,11 @@ rest the failure message will not tell you this:
   (`parseModelId`, `parseRequestId`, `fillRoute`) lives in
   `src/sdk/modelRoutes.ts`, a leaf both `models.ts` and `modelRequests.ts`
   import so that neither has to import the other for it.
+- **`src/sdk/modelRequests.ts` — `ESTIMATE_ROUTE_TEMPLATE`.** The path
+  `comfy.models.estimate` posts to, checked against `estimateRouterModelCost`'s
+  path in the same two places as `RUN_ROUTE_TEMPLATE`. The contract test also
+  asserts that operation's `200` is a bare `RouterCostEstimate`, the body
+  `estimate` parses as the quote.
 - **`src/sdk/modelRequests.ts` — the four `MODEL_REQUEST*` route templates.**
   The queued surface (`comfy.models.submit` / `subscribe` / `handle`) addresses
   a `requests` collection under the run route. Those four operations are **not

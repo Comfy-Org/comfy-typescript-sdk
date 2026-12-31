@@ -41,6 +41,7 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 
 import {
+  readEstimateRouteTemplate,
   readRouterOperations,
   readRouterRouteContract,
   readSuccessHeaderNames,
@@ -414,6 +415,8 @@ describe("router route coverage (spec/router-openapi.yaml)", () => {
         "404s until you do)",
     ).toBe(ESTIMATE_ROUTE_TEMPLATE);
     expect(byId.get("estimateRouterModelCost")?.method).toBe("post");
+    // The drift job reads the constant out of source text; hold it to the live one.
+    expect(await readEstimateRouteTemplate()).toBe(ESTIMATE_ROUTE_TEMPLATE);
   });
 
   it("addresses the schema route with the same two segments the run route takes", async () => {
@@ -696,6 +699,16 @@ describe("refusal subject wire names (spec/router-openapi.yaml)", () => {
     expect(at(properties, "budget", "$ref")).toBe(ref);
     expect(at(properties, "blocking_budgets", "type")).toBe("array");
     expect(at(properties, "blocking_budgets", "items", "$ref")).toBe(ref);
+  });
+
+  it("answers an estimate with a bare RouterCostEstimate, the body costEstimateOf reads", () => {
+    const ok = at(doc, "paths", ESTIMATE_ROUTE_TEMPLATE, "post", "responses", "200");
+    expect(
+      at(ok, "content", "application/json", "schema", "$ref"),
+      "the contract changed what the estimate route's 200 carries: update `estimate` in " +
+        "src/sdk/modelRequests.ts, which parses the whole body as the quote and would reject " +
+        "every answer as invalid_response",
+    ).toBe("#/components/schemas/RouterCostEstimate");
   });
 
   it("reads the RouterWarning shape the contract declares, once it declares one", () => {

@@ -436,7 +436,8 @@ export interface CostEstimate {
   /**
    * The decoded `estimate` object, unmodified — the escape hatch for a field
    * this interface does not model yet. A frozen copy, not the response body
-   * itself; its `warnings` array and the entries in it are frozen copies too.
+   * itself; its `warnings` array and each record in it are frozen copies too.
+   * Anything nested deeper, which the contract does not declare, is as decoded.
    */
   raw: Readonly<Record<string, unknown>>;
 }
@@ -1060,6 +1061,11 @@ interface QueueCall {
    * Hold each request to exactly what is left of {@link budgetMs}, without the
    * {@link MIN_REQUEST_TIMEOUT_MS} floor. For a call that is not a step of a
    * poll loop, whose `timeoutMs` is documented as its whole deadline.
+   *
+   * Without the floor a late retry could start with too little left to be
+   * answered, and its timeout would replace the failure the server gave. So a
+   * retry is scheduled only if it would leave {@link MIN_REQUEST_TIMEOUT_MS},
+   * and a deadline already spent is raised without sending anything.
    */
   exactDeadline?: boolean;
   retry: RetryOptions | false;
@@ -1101,6 +1107,17 @@ function callName(call: QueueCall): string {
   return call.what === "estimate"
     ? "the models.estimate call"
     : `the model queue's ${call.what} call`;
+}
+
+/** The deadline error for this call, with the caller's identifiers when it has any. */
+function deadlineError(call: QueueCall, cause?: unknown): ComfyError {
+  return new ComfyError(`${callName(call)} exceeded the deadline left for it`, {
+    code: "request_timeout",
+    // Spread only when given, as in `invalidResponse`.
+    ...(cause === undefined ? {} : { cause }),
+    idempotencyKey: call.idempotencyKey ?? null,
+    details: call.bytes?.details ?? call.envelopeDetails ?? null,
+  });
 }
 
 /**
@@ -1157,10 +1174,23 @@ async function send(call: QueueCall): Promise<QueueResponse> {
     elapsedMs: Date.now() - startedAt,
     remainingMs: deadlineAt === null ? null : deadlineAt - Date.now(),
   });
+  // The clock a RETRY is scheduled against: for an exact deadline, short of the
+  // least a request can be answered in. See QueueCall.exactDeadline.
+  const retryClock = () => {
+    const now = clock();
+    return call.exactDeadline === true && now.remainingMs !== null
+      ? { ...now, remainingMs: now.remainingMs - MIN_REQUEST_TIMEOUT_MS }
+      : now;
+  };
 
   let attempt = 0;
   for (;;) {
     const remainingMs = clock().remainingMs;
+    if (call.exactDeadline === true && remainingMs !== null && remainingMs <= 0) {
+      // A timer signal of 0 ms is not aborted yet, so `fetch` would still send.
+      call.signal?.throwIfAborted();
+      throw deadlineError(call);
+    }
     // Floored for this ONE request, unless the call asked for its exact
     // deadline; the loop's own bound is unfloored, so a spent budget still
     // stops the next attempt. See MIN_REQUEST_TIMEOUT_MS.
@@ -1193,7 +1223,7 @@ async function send(call: QueueCall): Promise<QueueResponse> {
             : null;
         if (pace !== null && pace > 0) {
           const delay = pace * 1000;
-          const now = clock();
+          const now = retryClock();
           if (
             retry.budgetMs > 0 &&
             delay <= MAX_TIMER_MS &&
@@ -1203,7 +1233,7 @@ async function send(call: QueueCall): Promise<QueueResponse> {
             repeatAfterMs = delay;
           }
         } else {
-          repeatAfterMs = nextAttemptDelayMs(attempt, retry, clock());
+          repeatAfterMs = nextAttemptDelayMs(attempt, retry, retryClock());
         }
       }
       // Inside the same `try` as the fetch on purpose: the deadline covers
@@ -1250,14 +1280,9 @@ async function send(call: QueueCall): Promise<QueueResponse> {
         // that expires while a COMPLETED result is streaming leaves a
         // `subscribe` caller, who holds no handle, only this error to find
         // the finished generation by.
-        throw new ComfyError(`${callName(call)} exceeded the deadline left for it`, {
-          code: "request_timeout",
-          cause: exc,
-          idempotencyKey: call.idempotencyKey ?? null,
-          details: call.bytes?.details ?? call.envelopeDetails ?? null,
-        });
+        throw deadlineError(call, exc);
       }
-      const delay = nextAttemptDelayMs(attempt, retry, clock());
+      const delay = nextAttemptDelayMs(attempt, retry, retryClock());
       if (delay === null) throw exc;
       await abortableSleep(delay, call.signal);
       attempt += 1;
@@ -1342,8 +1367,15 @@ async function readEnvelope(response: Response, call: QueueCall): Promise<string
   }
 }
 
-/** Decode a queue response, raising the typed router error for a non-2xx. */
-function decode(response: QueueResponse, accepted: readonly number[]): unknown {
+/**
+ * Decode a response, raising the typed router error for a non-2xx. `subject`
+ * names what answered in an error message.
+ */
+function decode(
+  response: QueueResponse,
+  accepted: readonly number[],
+  subject = "the queue",
+): unknown {
   let body: unknown;
   let parsed = true;
   let parseError: unknown;
@@ -1369,8 +1401,8 @@ function decode(response: QueueResponse, accepted: readonly number[]): unknown {
     // may well be valid JSON.
     throw invalidResponse(
       parseError instanceof SyntaxError
-        ? `the queue answered ${String(response.status)} with a body that is not JSON`
-        : `the queue answered ${String(response.status)} with a body this process ran out ` +
+        ? `${subject} answered ${String(response.status)} with a body that is not JSON`
+        : `${subject} answered ${String(response.status)} with a body this process ran out ` +
             "of resources parsing (see cause); the body itself may be valid JSON",
       response.headers.get(REQUEST_ID_HEADER),
       response.status,
@@ -1379,7 +1411,7 @@ function decode(response: QueueResponse, accepted: readonly number[]): unknown {
   }
   if (!accepted.includes(response.status)) {
     throw invalidResponse(
-      `the queue answered ${String(response.status)} where one of ` +
+      `${subject} answered ${String(response.status)} where one of ` +
         `${accepted.join(", ")} was expected`,
       response.headers.get(REQUEST_ID_HEADER),
       response.status,
@@ -2268,9 +2300,10 @@ export function handle<TData = unknown>(model: string, requestId: string): Reque
 /**
  * Route `comfy.models.estimate` posts to — Router's pre-run cost-estimate
  * endpoint. Pinned against the vendored contract's `estimateRouterModelCost`
- * path in `router-spec-contract.test.ts`, the same way `RUN_ROUTE_TEMPLATE` is
- * pinned against `runRouterModel`: a sync that moves this route should
- * redden that test rather than leaving `estimate` posting into a 404.
+ * path in both `router-spec-contract.test.ts` and `pnpm check:spec-drift`, the
+ * same way `RUN_ROUTE_TEMPLATE` is pinned against `runRouterModel`: a sync that
+ * moves this route should redden them rather than leaving `estimate` posting
+ * into a 404.
  */
 export const ESTIMATE_ROUTE_TEMPLATE = "/v2/models/{provider}/{model}/estimate";
 
@@ -2294,7 +2327,10 @@ export interface EstimateOptions {
   signal?: AbortSignal;
   /**
    * Per-call deadline in milliseconds, covering every attempt. Omit for
-   * {@link DEFAULT_ESTIMATE_TIMEOUT_MS}; pass `null` to disable it.
+   * {@link DEFAULT_ESTIMATE_TIMEOUT_MS}; pass `null` to disable it. Enforced
+   * as given: `0` rejects without sending anything, and a retry that would
+   * leave under a second is not made, so the failure the server gave is raised
+   * rather than a timeout.
    */
   timeoutMs?: number | null;
   /**
@@ -2362,7 +2398,7 @@ export async function estimate(
     what: "estimate",
     paced503: true,
   });
-  const body = decode(response, [200]);
+  const body = decode(response, [200], "the models.estimate call");
   const quote = costEstimateOf(body);
   if (quote === null) {
     // The one failure that is this SDK's own rather than the server's: a 200
