@@ -148,6 +148,9 @@ const RECOVERY_RESULT_TIMEOUT_MS = 60_000;
  * make no readable request at all. The loop is still bounded: past the
  * deadline no FURTHER request is started, so a wait overruns by at most one
  * request of this length. Matches the Python SDK's `_MIN_HTTP_TIMEOUT`.
+ *
+ * {@link Models.estimate} is exempt: it is one call rather than a poll loop,
+ * so its `timeoutMs` is enforced as given.
  */
 export const MIN_REQUEST_TIMEOUT_MS = 1_000;
 
@@ -417,12 +420,16 @@ export interface CostEstimate {
    * its `estimate` object rather than inside it, so a submit's quote (read
    * through this same parser) never populates this field — read
    * `handle.get()`'s own disclosure for that surface once it carries one.
+   *
+   * Every quote this SDK returns sets it, to the notes or to `null`. It is
+   * optional only so a `CostEstimate` built by hand (a test double, an
+   * adapter) from before the field existed still compiles.
    */
-  warnings: readonly RouterWarning[] | null;
+  warnings?: readonly RouterWarning[] | null;
   /**
    * The decoded `estimate` object, unmodified — the escape hatch for a field
    * this interface does not model yet. A frozen copy, not the response body
-   * itself.
+   * itself; its `warnings` array and the entries in it are frozen copies too.
    */
   raw: Readonly<Record<string, unknown>>;
 }
@@ -922,9 +929,22 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
     reason,
     warnings,
     // A copy, so freezing it does not freeze the caller's decoded body and
-    // nothing holding the estimate can change what it reports. Every field the
-    // contract declares is a scalar, so one level is the whole object.
-    raw: Object.freeze({ ...value }),
+    // nothing holding the estimate can change what it reports. `warnings` is
+    // the one declared field that is not a scalar, so its array and records
+    // are copied and frozen too; an entry `warnings` above dropped as
+    // malformed is still here as the server sent it.
+    raw: Object.freeze(
+      Array.isArray(value.warnings)
+        ? {
+            ...value,
+            warnings: Object.freeze(
+              value.warnings.map((entry: unknown) =>
+                isRecord(entry) ? Object.freeze({ ...entry }) : entry,
+              ),
+            ),
+          }
+        : { ...value },
+    ),
   });
 }
 
@@ -1030,6 +1050,12 @@ interface QueueCall {
   signal?: AbortSignal;
   /** What is left of the caller's deadline, or `null` for none. */
   budgetMs: number | null;
+  /**
+   * Hold each request to exactly what is left of {@link budgetMs}, without the
+   * {@link MIN_REQUEST_TIMEOUT_MS} floor. For a call that is not a step of a
+   * poll loop, whose `timeoutMs` is documented as its whole deadline.
+   */
+  exactDeadline?: boolean;
   retry: RetryOptions | false;
   /** Names the call in a deadline message: `submit`, `status`, ... */
   what: string;
@@ -1116,9 +1142,13 @@ async function send(call: QueueCall): Promise<QueueResponse> {
   let attempt = 0;
   for (;;) {
     const remainingMs = clock().remainingMs;
-    // Floored for this ONE request; the loop's own bound is unfloored, so a
-    // spent budget still stops the next attempt. See MIN_REQUEST_TIMEOUT_MS.
-    const requestMs = remainingMs === null ? null : Math.max(remainingMs, MIN_REQUEST_TIMEOUT_MS);
+    // Floored for this ONE request, unless the call asked for its exact
+    // deadline; the loop's own bound is unfloored, so a spent budget still
+    // stops the next attempt. See MIN_REQUEST_TIMEOUT_MS.
+    const requestMs =
+      remainingMs === null || call.exactDeadline === true
+        ? remainingMs
+        : Math.max(remainingMs, MIN_REQUEST_TIMEOUT_MS);
     const signal = composeSignal(call.signal, requestMs);
     let response: Response;
     let bodyText: string;
@@ -2312,6 +2342,7 @@ export async function estimate(
     // `Idempotency-Key` header at all — see `EstimateOptions.retry`.
     signal: options.signal,
     budgetMs: options.timeoutMs === undefined ? DEFAULT_ESTIMATE_TIMEOUT_MS : options.timeoutMs,
+    exactDeadline: true,
     retry: options.retry ?? {},
     what: "estimate",
   });

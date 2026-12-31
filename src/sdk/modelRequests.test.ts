@@ -484,6 +484,35 @@ describe("comfy.models.estimate", () => {
     });
   });
 
+  it("enforces a timeoutMs under the queue's one-second request floor", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = { ...BASE, source: "exact", amount: "0.04" };
+      // Longer than the deadline and well inside the floor: a floored request
+      // would wait this out and resolve.
+      server.state.delayMs = 400;
+      const err = (await comfy.models
+        .estimate(MODEL, {}, { timeoutMs: 50 })
+        .catch((e: unknown) => e)) as ComfyError;
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("request_timeout");
+    });
+  });
+
+  it("rejects with the caller's own abort reason, not a deadline error", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = { ...BASE, source: "exact", amount: "0.04" };
+      server.state.delayMs = 400;
+      const controller = new AbortController();
+      const reason = new Error("caller stopped");
+      setTimeout(() => controller.abort(reason), 20);
+      await expect(
+        comfy.models.estimate(MODEL, {}, { timeoutMs: 300, signal: controller.signal }),
+      ).rejects.toBe(reason);
+    });
+  });
+
   it("refuses a malformed model ID and a non-object input locally", async () => {
     const fetchSpy = forbidNetwork();
     config({ credentials: CREDENTIAL });
@@ -800,6 +829,25 @@ describe("RequestHandle.estimate", () => {
     expect(estimate?.raw).not.toBe(wire);
     expect(Object.isFrozen(estimate?.raw)).toBe(true);
     expect(Object.isFrozen(wire)).toBe(false);
+  });
+
+  it("freezes raw.warnings and its records, keeping a malformed entry as sent", () => {
+    const warning = { code: "setting_conflict", field: "body.duration", message: "clamped" };
+    const wire = {
+      ...BASE,
+      source: "exact",
+      amount: "0.04",
+      warnings: [warning, { code: "missing_field" }, "not an object"],
+    };
+    const raw = costEstimateOf(wire)?.raw;
+    expect(raw).toEqual(wire);
+    const entries = raw?.warnings as unknown[];
+    expect(Object.isFrozen(entries)).toBe(true);
+    expect(Object.isFrozen(entries[0])).toBe(true);
+    expect(Object.isFrozen(entries[1])).toBe(true);
+    // The decoded body itself is left alone.
+    expect(Object.isFrozen(wire.warnings)).toBe(false);
+    expect(Object.isFrozen(warning)).toBe(false);
   });
 
   it("reads a non-finite number as malformed, and never throws on any input", () => {
