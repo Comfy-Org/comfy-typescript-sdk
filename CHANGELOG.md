@@ -11,6 +11,23 @@ remain the authoritative record for those versions.
 
 ## [Unreleased]
 
+### Added
+
+- `comfy.models.estimate(model, input, options?)` prices a model call the way
+  `run` would price it — in US dollars, at Comfy's standard list price —
+  **without running it**: nothing is dispatched to the provider and nothing
+  is charged. It resolves to the same `CostEstimate` the queued submit's
+  acceptance already exposes on `handle.estimate`, now also carrying
+  `warnings` (non-blocking notes about how the inputs combine, present only
+  on this route's own response). It is a list-price estimate, not the final
+  charge and not a price lock, and an absent `amount` never means free —
+  only `isFree` does. `input` is validated against the model's own schema
+  first, so a rejected body is the same `422` here as on `run`. It raises the
+  same typed `routerErrors.*` hierarchy `submit` does, and takes no
+  `Idempotency-Key`: the route reserves none, so it is safe to retry on
+  a transport failure or a 5xx. A `503` that names a `Retry-After` is retried
+  after that wait. An unreadable `warnings` never costs the caller the quote.
+
 ## [0.9.0] - 2026-12-22
 
 ### Added

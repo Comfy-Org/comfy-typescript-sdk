@@ -44,6 +44,7 @@ export {
 export {
   CANCEL_TIMEOUT_MS,
   COMPLETED,
+  DEFAULT_ESTIMATE_TIMEOUT_MS,
   DEFAULT_SUBMIT_TIMEOUT_MS,
   MAX_RETRY_AFTER_MS,
   MIN_REQUEST_TIMEOUT_MS,
@@ -52,8 +53,10 @@ export {
   type CostEstimate,
   type DetachedRequest,
   type DetachingSubscribeOptions,
+  type EstimateOptions,
   type QueueUpdate,
   type GetOptions,
+  type RouterWarning,
   type SubmitOptions,
   type SubscribeOptions,
   type WaitOptions,

@@ -148,6 +148,9 @@ const RECOVERY_RESULT_TIMEOUT_MS = 60_000;
  * make no readable request at all. The loop is still bounded: past the
  * deadline no FURTHER request is started, so a wait overruns by at most one
  * request of this length. Matches the Python SDK's `_MIN_HTTP_TIMEOUT`.
+ *
+ * {@link Models.estimate} is exempt: it is one call rather than a poll loop,
+ * so its `timeoutMs` is enforced as given.
  */
 export const MIN_REQUEST_TIMEOUT_MS = 1_000;
 
@@ -404,11 +407,58 @@ export interface CostEstimate {
    */
   reason: string | null;
   /**
+   * Non-blocking notes about how this request's inputs combine — a setting
+   * conflict, an input folded into another — that never change the response
+   * status and never repeat a value the request sent. `null` when the
+   * response named none, which is the common case: Router omits this array
+   * both when there is nothing to say and when the check itself is off, so
+   * absence is not a statement that the inputs are free of notes. Also `null`
+   * when what was sent is not an array: a note is advisory, so an unreadable
+   * one never costs the caller the price. An entry missing its `code`, `field`
+   * or `message` is left out; {@link raw} still has everything as sent.
+   *
+   * The vendored contract this SDK is checked against does not declare
+   * `warnings` yet; `router-spec-contract.test.ts` checks this shape against
+   * it once it does.
+   *
+   * Only {@link Models.estimate}'s own response sets this today: Router
+   * carries `warnings` inside the quote itself there, while
+   * a queued {@link Models.submit} admission reports warnings as a sibling of
+   * its `estimate` object rather than inside it, so a submit's quote (read
+   * through this same parser) never populates this field — read
+   * `handle.get()`'s own disclosure for that surface once it carries one.
+   *
+   * Every quote this SDK returns sets it, to the notes or to `null`. It is
+   * optional only so a `CostEstimate` built by hand (a test double, an
+   * adapter) from before the field existed still compiles.
+   */
+  warnings?: readonly RouterWarning[] | null;
+  /**
    * The decoded `estimate` object, unmodified — the escape hatch for a field
    * this interface does not model yet. A frozen copy, not the response body
-   * itself.
+   * itself; its `warnings` array and each record in it are frozen copies too.
+   * Anything nested deeper, which the contract does not declare, is as decoded.
    */
   raw: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * One non-blocking note about a request that was accepted — Router's
+ * `RouterWarning`. It never changes the response status and
+ * never repeats a value the request sent.
+ */
+export interface RouterWarning {
+  /**
+   * A stable reason code (`setting_conflict`, `inputs_conflict`,
+   * `too_few_items`, ...), verbatim. An open string: new codes can be added
+   * server side, so treat one this release does not recognise as a generic
+   * warning rather than refusing it.
+   */
+  readonly code: string;
+  /** The request field this note is about, as a path such as `body.duration`. */
+  readonly field: string;
+  /** Human-readable explanation. Do not parse it. */
+  readonly message: string;
 }
 
 /** Options accepted by {@link Models.submit}. */
@@ -574,6 +624,28 @@ function text(value: unknown): string | null {
 
 /** A Router dollar figure: `"0.04"`, `"12"` — digits, an optional fraction, nothing else. */
 const DOLLARS = /^\d+(?:\.\d+)?$/;
+
+/**
+ * Parse one `RouterWarning` entry, keeping it only if all three required
+ * fields are present, non-blank strings — the same rule {@link parseDetailEntry}
+ * in `./routerErrors.ts` applies to a validation failure: a warning with no
+ * `message` is worse than no warning at all. A malformed entry is DROPPED
+ * rather than failing the whole `warnings` array, since the array itself is
+ * advisory and one bad entry should not cost a caller every other note.
+ */
+function parseWarningEntry(raw: unknown): RouterWarning | null {
+  if (!isRecord(raw)) return null;
+  const code = text(raw.code);
+  const field = text(raw.field);
+  const message = text(raw.message);
+  if (code === null || field === null || message === null) return null;
+  return Object.freeze({ code, field, message });
+}
+
+/** A frozen shallow copy of a record; anything else is returned as it is. */
+function frozenRecord(value: unknown): unknown {
+  return isRecord(value) ? Object.freeze({ ...value }) : value;
+}
 
 /**
  * Compare two {@link DOLLARS} figures exactly: negative, zero or positive as
@@ -784,6 +856,15 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
   const minAmountCents = optionalNumber(value.min_amount_cents);
   const maxAmountCents = optionalNumber(value.max_amount_cents);
   const credits = optionalNumber(value.credits);
+  // Unlike the figures above, an unreadable `warnings` never makes the quote
+  // malformed: it is advisory, so losing it must not lose the price. A value
+  // that is not an array reads as `null`, and a malformed ENTRY is dropped
+  // (see `parseWarningEntry`); `raw` keeps both as sent.
+  const warnings: readonly RouterWarning[] | null = Array.isArray(value.warnings)
+    ? Object.freeze(
+        value.warnings.map(parseWarningEntry).filter((w): w is RouterWarning => w !== null),
+      )
+    : null;
   if (
     amount === undefined ||
     minAmount === undefined ||
@@ -855,10 +936,22 @@ export function costEstimateOf(value: unknown): CostEstimate | null {
     maxAmountCents,
     credits,
     reason,
+    warnings,
     // A copy, so freezing it does not freeze the caller's decoded body and
-    // nothing holding the estimate can change what it reports. Every field the
-    // contract declares is a scalar, so one level is the whole object.
-    raw: Object.freeze({ ...value }),
+    // nothing holding the estimate can change what it reports. `warnings` is
+    // the one declared field that is not a scalar, so its array and records
+    // are copied and frozen too; an entry `warnings` above dropped as
+    // malformed is still here as the server sent it.
+    raw: Object.freeze(
+      "warnings" in value
+        ? {
+            ...value,
+            warnings: Array.isArray(value.warnings)
+              ? Object.freeze(value.warnings.map(frozenRecord))
+              : frozenRecord(value.warnings),
+          }
+        : { ...value },
+    ),
   });
 }
 
@@ -964,9 +1057,26 @@ interface QueueCall {
   signal?: AbortSignal;
   /** What is left of the caller's deadline, or `null` for none. */
   budgetMs: number | null;
+  /**
+   * Hold each request to exactly what is left of {@link budgetMs}, without the
+   * {@link MIN_REQUEST_TIMEOUT_MS} floor. For a call that is not a step of a
+   * poll loop, whose `timeoutMs` is documented as its whole deadline.
+   *
+   * Without the floor a late retry could start with too little left to be
+   * answered, and its timeout would replace the failure the server gave. So a
+   * retry is scheduled only if it would leave {@link MIN_REQUEST_TIMEOUT_MS},
+   * and a deadline already spent is raised without sending anything.
+   */
+  exactDeadline?: boolean;
   retry: RetryOptions | false;
   /** Names the call in a deadline message: `submit`, `status`, ... */
   what: string;
+  /**
+   * Wait out a `503`'s own `Retry-After` before asking again, instead of the
+   * jittered backoff, and raise the `503` when that wait does not fit the
+   * budget. For the routes whose contract paces a capacity refusal.
+   */
+  paced503?: boolean;
   /** The `Accept` header; `application/json` when unset. */
   accept?: string;
   /**
@@ -990,6 +1100,24 @@ interface QueueCall {
   envelopeBytes?: number | null;
   /** For an envelope read: how a caller raises {@link envelopeBytes}, if one can. */
   envelopeHint?: string;
+}
+
+/** How an error message names this call. `estimate` queues nothing. */
+function callName(call: QueueCall): string {
+  return call.what === "estimate"
+    ? "the models.estimate call"
+    : `the model queue's ${call.what} call`;
+}
+
+/** The deadline error for this call, with the caller's identifiers when it has any. */
+function deadlineError(call: QueueCall, cause?: unknown): ComfyError {
+  return new ComfyError(`${callName(call)} exceeded the deadline left for it`, {
+    code: "request_timeout",
+    // Spread only when given, as in `invalidResponse`.
+    ...(cause === undefined ? {} : { cause }),
+    idempotencyKey: call.idempotencyKey ?? null,
+    details: call.bytes?.details ?? call.envelopeDetails ?? null,
+  });
 }
 
 /**
@@ -1046,13 +1174,30 @@ async function send(call: QueueCall): Promise<QueueResponse> {
     elapsedMs: Date.now() - startedAt,
     remainingMs: deadlineAt === null ? null : deadlineAt - Date.now(),
   });
+  // The clock a RETRY is scheduled against: for an exact deadline, short of the
+  // least a request can be answered in. See QueueCall.exactDeadline.
+  const retryClock = () => {
+    const now = clock();
+    return call.exactDeadline === true && now.remainingMs !== null
+      ? { ...now, remainingMs: now.remainingMs - MIN_REQUEST_TIMEOUT_MS }
+      : now;
+  };
 
   let attempt = 0;
   for (;;) {
     const remainingMs = clock().remainingMs;
-    // Floored for this ONE request; the loop's own bound is unfloored, so a
-    // spent budget still stops the next attempt. See MIN_REQUEST_TIMEOUT_MS.
-    const requestMs = remainingMs === null ? null : Math.max(remainingMs, MIN_REQUEST_TIMEOUT_MS);
+    if (call.exactDeadline === true && remainingMs !== null && remainingMs <= 0) {
+      // A timer signal of 0 ms is not aborted yet, so `fetch` would still send.
+      call.signal?.throwIfAborted();
+      throw deadlineError(call);
+    }
+    // Floored for this ONE request, unless the call asked for its exact
+    // deadline; the loop's own bound is unfloored, so a spent budget still
+    // stops the next attempt. See MIN_REQUEST_TIMEOUT_MS.
+    const requestMs =
+      remainingMs === null || call.exactDeadline === true
+        ? remainingMs
+        : Math.max(remainingMs, MIN_REQUEST_TIMEOUT_MS);
     const signal = composeSignal(call.signal, requestMs);
     let response: Response;
     let bodyText: string;
@@ -1073,12 +1218,12 @@ async function send(call: QueueCall): Promise<QueueResponse> {
       // gave, rather than a synthetic "retries exhausted".
       if (isRetryableStatus(response.status, response.headers.get(ERROR_TYPE_HEADER))) {
         const pace =
-          call.what === "result" && response.status === 503
+          call.paced503 === true && response.status === 503
             ? parseRetryAfter(response.headers)
             : null;
         if (pace !== null && pace > 0) {
           const delay = pace * 1000;
-          const now = clock();
+          const now = retryClock();
           if (
             retry.budgetMs > 0 &&
             delay <= MAX_TIMER_MS &&
@@ -1088,7 +1233,7 @@ async function send(call: QueueCall): Promise<QueueResponse> {
             repeatAfterMs = delay;
           }
         } else {
-          repeatAfterMs = nextAttemptDelayMs(attempt, retry, clock());
+          repeatAfterMs = nextAttemptDelayMs(attempt, retry, retryClock());
         }
       }
       // Inside the same `try` as the fetch on purpose: the deadline covers
@@ -1135,17 +1280,9 @@ async function send(call: QueueCall): Promise<QueueResponse> {
         // that expires while a COMPLETED result is streaming leaves a
         // `subscribe` caller, who holds no handle, only this error to find
         // the finished generation by.
-        throw new ComfyError(
-          `the model queue's ${call.what} call exceeded the deadline left for it`,
-          {
-            code: "request_timeout",
-            cause: exc,
-            idempotencyKey: call.idempotencyKey ?? null,
-            details: call.bytes?.details ?? call.envelopeDetails ?? null,
-          },
-        );
+        throw deadlineError(call, exc);
       }
-      const delay = nextAttemptDelayMs(attempt, retry, clock());
+      const delay = nextAttemptDelayMs(attempt, retry, retryClock());
       if (delay === null) throw exc;
       await abortableSleep(delay, call.signal);
       attempt += 1;
@@ -1192,18 +1329,18 @@ async function readEnvelope(response: Response, call: QueueCall): Promise<string
     : MAX_ENVELOPE_BYTES;
   try {
     return decodeUtf8(
-      await readBodyWithin(
-        response,
-        limit,
-        `the model queue's ${call.what} call`,
-        call.idempotencyKey ?? null,
-      ),
+      await readBodyWithin(response, limit, callName(call), call.idempotencyKey ?? null),
     );
   } catch (exc) {
     // A caller's abort is theirs, whatever its reason: an abort with a
     // `RangeError` reason rejects the read with that reason, and classifying
     // it below would re-dress it as a failed allocation.
     if (call.signal?.aborted) throw exc;
+    // On an exact-deadline call, an error body that stalls past the deadline or
+    // loses its connection does not undo the answer: the status line and headers
+    // already name the failure and its `Retry-After`. Decoded as empty, as below,
+    // rather than traded for a timeout or re-sent as a transport failure.
+    if (call.exactDeadline === true && !response.ok) return "";
     const unholdable = exc instanceof RangeError;
     if (!unholdable && !isTooLarge(exc)) throw exc;
     // An error envelope is truncated, not refused, so the only breach one
@@ -1226,7 +1363,7 @@ async function readEnvelope(response: Response, call: QueueCall): Promise<string
     // runtime could not hold is not fixed by a larger (or a lifted) limit.
     const hint = unbuffered || call.envelopeHint === undefined ? "" : `; ${call.envelopeHint}`;
     throw invalidResponse(
-      `the model queue's ${call.what} call answered ${String(response.status)} with ${what}${hint}`,
+      `${callName(call)} answered ${String(response.status)} with ${what}${hint}`,
       response.headers.get(REQUEST_ID_HEADER),
       response.status,
       exc,
@@ -1235,8 +1372,15 @@ async function readEnvelope(response: Response, call: QueueCall): Promise<string
   }
 }
 
-/** Decode a queue response, raising the typed router error for a non-2xx. */
-function decode(response: QueueResponse, accepted: readonly number[]): unknown {
+/**
+ * Decode a response, raising the typed router error for a non-2xx. `subject`
+ * names what answered in an error message.
+ */
+function decode(
+  response: QueueResponse,
+  accepted: readonly number[],
+  subject = "the queue",
+): unknown {
   let body: unknown;
   let parsed = true;
   let parseError: unknown;
@@ -1262,8 +1406,8 @@ function decode(response: QueueResponse, accepted: readonly number[]): unknown {
     // may well be valid JSON.
     throw invalidResponse(
       parseError instanceof SyntaxError
-        ? `the queue answered ${String(response.status)} with a body that is not JSON`
-        : `the queue answered ${String(response.status)} with a body this process ran out ` +
+        ? `${subject} answered ${String(response.status)} with a body that is not JSON`
+        : `${subject} answered ${String(response.status)} with a body this process ran out ` +
             "of resources parsing (see cause); the body itself may be valid JSON",
       response.headers.get(REQUEST_ID_HEADER),
       response.status,
@@ -1272,7 +1416,7 @@ function decode(response: QueueResponse, accepted: readonly number[]): unknown {
   }
   if (!accepted.includes(response.status)) {
     throw invalidResponse(
-      `the queue answered ${String(response.status)} where one of ` +
+      `${subject} answered ${String(response.status)} where one of ` +
         `${accepted.join(", ")} was expected`,
       response.headers.get(REQUEST_ID_HEADER),
       response.status,
@@ -1644,6 +1788,7 @@ export class RequestHandle<TData = unknown> {
       budgetMs: options.budgetMs,
       retry: options.retry,
       what: "result",
+      paced503: true,
       // Same string and reason as `run`: the result 200 declares a `*/*`
       // binary arm alongside the JSON one, and this call now handles both.
       accept: "application/json, */*;q=0.9",
@@ -2155,4 +2300,120 @@ export function handle<TData = unknown>(model: string, requestId: string): Reque
   parseModelId(model, "handle");
   parseRequestId(requestId, "handle");
   return new RequestHandle<TData>(model, requestId);
+}
+
+/**
+ * Route `comfy.models.estimate` posts to — Router's pre-run cost-estimate
+ * endpoint. Pinned against the vendored contract's `estimateRouterModelCost`
+ * path in both `router-spec-contract.test.ts` and `pnpm check:spec-drift`, the
+ * same way `RUN_ROUTE_TEMPLATE` is pinned against `runRouterModel`: a sync that
+ * moves this route should redden them rather than leaving `estimate` posting
+ * into a 404.
+ */
+export const ESTIMATE_ROUTE_TEMPLATE = "/v2/models/{provider}/{model}/estimate";
+
+/**
+ * Default deadline for one {@link Models.estimate} call, in milliseconds.
+ *
+ * Nothing here waits on a generation — the route prices the body without
+ * dispatching it, and nothing is charged — so it is sized like
+ * {@link DEFAULT_SUBMIT_TIMEOUT_MS} rather than {@link DEFAULT_RUN_TIMEOUT_MS}:
+ * long enough for an ordinary round trip, short enough that a broken
+ * connection does not park a caller who only asked for a price.
+ */
+export const DEFAULT_ESTIMATE_TIMEOUT_MS = 60_000;
+
+/** Options accepted by {@link Models.estimate}. */
+export interface EstimateOptions {
+  /**
+   * Abort the call. Honoured between retries as well as during one, the same
+   * as {@link SubmitOptions.signal}.
+   */
+  signal?: AbortSignal;
+  /**
+   * Per-call deadline in milliseconds, covering every attempt. Omit for
+   * {@link DEFAULT_ESTIMATE_TIMEOUT_MS}; pass `null` to disable it. Enforced
+   * as given: `0` rejects without sending anything, and a retry that would
+   * leave under a second is not made, so the failure the server gave is raised
+   * rather than a timeout.
+   */
+  timeoutMs?: number | null;
+  /**
+   * Retry policy for this call. Omit for the defaults in `./retry.ts`
+   * (ordinary jittered backoff on a transport failure or a 5xx), or pass
+   * `false` for a single attempt. A `503` that names a `Retry-After` is Router
+   * refusing for capacity: it is asked again after exactly that wait, or
+   * raised at once when the wait does not fit the retry budget and
+   * {@link timeoutMs}.
+   *
+   * Safe to retry, unlike `run` or `submit`: the route only prices the
+   * body, it never dispatches it, so nothing is running and nothing is
+   * charged either way — a retried estimate cannot price or bill the same
+   * call twice. There is accordingly no `Idempotency-Key` on this call at
+   * all: the contract reserves none for it, so a resend is simply a fresh
+   * price request rather than a collect of one already in flight.
+   */
+  retry?: RetryOptions | false;
+  /**
+   * `model_provider` — price the body as Router would dispatch it to this
+   * alternate serving provider, instead of the model's own. Omitted, the
+   * quote is for the model's own provider: this route serves no call, so,
+   * unlike `run`, it has no dispatch-time provider choice of Router's own to
+   * quote instead.
+   */
+  modelProvider?: string;
+}
+
+/**
+ * Price `model` with `input` before running it, without running it.
+ *
+ * See {@link Models.estimate} in `./models.ts` for the documented surface.
+ */
+export async function estimate(
+  model: string,
+  input: Record<string, unknown>,
+  options: EstimateOptions = {},
+): Promise<CostEstimate> {
+  // Credentials and the model id first, same as `submit`: a process with
+  // neither should fail at the call site rather than on a round trip.
+  requireCredentials();
+  const id = parseModelId(model, "estimate");
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    throw new TypeError(
+      `models.estimate(model, input): input must be the model's native JSON input object, got ${
+        Array.isArray(input) ? "array" : String(input === null ? "null" : typeof input)
+      }`,
+    );
+  }
+  const url = new URL(`${resolveBaseUrl()}${fillRoute(ESTIMATE_ROUTE_TEMPLATE, id)}`);
+  if (options.modelProvider !== undefined) {
+    url.searchParams.set("model_provider", options.modelProvider);
+  }
+
+  const response = await send({
+    method: "POST",
+    url: url.toString(),
+    body: JSON.stringify(input),
+    // No `idempotencyKey`: the route reserves none, so `send` sends no
+    // `Idempotency-Key` header at all — see `EstimateOptions.retry`.
+    signal: options.signal,
+    budgetMs: options.timeoutMs === undefined ? DEFAULT_ESTIMATE_TIMEOUT_MS : options.timeoutMs,
+    exactDeadline: true,
+    retry: options.retry ?? {},
+    what: "estimate",
+    paced503: true,
+  });
+  const body = decode(response, [200], "the models.estimate call");
+  const quote = costEstimateOf(body);
+  if (quote === null) {
+    // The one failure that is this SDK's own rather than the server's: a 200
+    // this SDK cannot read as a quote is reported as such rather than handed
+    // back as a fabricated zero-cost estimate.
+    throw invalidResponse(
+      `models.estimate(${JSON.stringify(model)}) answered 200 with a body that is not a readable cost quote`,
+      response.headers.get(REQUEST_ID_HEADER),
+      response.status,
+    );
+  }
+  return quote;
 }

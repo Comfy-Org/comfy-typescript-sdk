@@ -15,11 +15,12 @@
  *    `spec/router-openapi.yaml`. Nothing is generated from that contract, so
  *    there is nothing to regenerate and diff — the check is a comparison of
  *    the route constants (`RUN_ROUTE_TEMPLATE`, `CATALOG_ROUTE_TEMPLATE`,
- *    `SCHEMA_ROUTE_TEMPLATE`, `COMFY_ROUTER_BASE_URL`) against the paths and
- *    host the contract declares. `src/sdk/router-spec-contract.test.ts`
- *    asserts the same agreement in the unit suite; this runs it in the drift
- *    job too, so a Router sync that moves the route reddens the job whose name
- *    says why rather than only `pnpm test`.
+ *    `SCHEMA_ROUTE_TEMPLATE`, `ESTIMATE_ROUTE_TEMPLATE`,
+ *    `COMFY_ROUTER_BASE_URL`) against the paths and host the contract
+ *    declares. `src/sdk/router-spec-contract.test.ts` asserts the same
+ *    agreement in the unit suite; this runs it in the drift job too, so a
+ *    Router sync that moves a route reddens the job whose name says why rather
+ *    than only `pnpm test`.
  */
 
 import { createClient } from "@hey-api/openapi-ts";
@@ -30,6 +31,8 @@ import { fileURLToPath } from "node:url";
 
 import {
   CATALOG_OPERATION_ID,
+  ESTIMATE_OPERATION_ID,
+  readEstimateRouteTemplate,
   readRouterBaseUrl,
   readRouterOperations,
   readRouterRouteContract,
@@ -42,8 +45,6 @@ import {
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
-/** The verb both discovery methods send; the contract has to declare the same. */
-const DISCOVERY_METHOD = "get";
 const COMMITTED_DIR = join(ROOT, "src", "low", "generated");
 const GENERATED_FILES = ["types.gen.ts", "zod.gen.ts", "index.ts"];
 
@@ -106,15 +107,18 @@ async function checkRouterRoute() {
   let operations;
   let catalogTemplate;
   let schemaTemplate;
+  let estimateTemplate;
   try {
-    [contract, template, baseUrl, operations, catalogTemplate, schemaTemplate] = await Promise.all([
-      readRouterRouteContract(),
-      readRunRouteTemplate(),
-      readRouterBaseUrl(),
-      readRouterOperations(),
-      readRouteTemplate("CATALOG_ROUTE_TEMPLATE"),
-      readRouteTemplate("SCHEMA_ROUTE_TEMPLATE"),
-    ]);
+    [contract, template, baseUrl, operations, catalogTemplate, schemaTemplate, estimateTemplate] =
+      await Promise.all([
+        readRouterRouteContract(),
+        readRunRouteTemplate(),
+        readRouterBaseUrl(),
+        readRouterOperations(),
+        readRouteTemplate("CATALOG_ROUTE_TEMPLATE"),
+        readRouteTemplate("SCHEMA_ROUTE_TEMPLATE"),
+        readEstimateRouteTemplate(),
+      ]);
   } catch (error) {
     console.error(`ERROR: could not compare the Router route against spec/router-openapi.yaml.\n`);
     console.error(error instanceof Error ? error.message : String(error));
@@ -136,30 +140,40 @@ async function checkRouterRoute() {
         `spec/router-openapi.yaml declares "${contract.serverUrl}" as \`servers[0].url\`.`,
     );
   }
-  // The two discovery routes, pinned the same way. `comfy.models.list` and
-  // `comfy.models.schema` build their URLs from these constants and send GET,
-  // so a sync that moves either path turns the method into a 404, and one
+  // The two discovery routes and the estimate route, pinned the same way. Each
+  // method builds its URL from its constant and sends the verb named here, so
+  // a sync that moves a path turns the method into a 404, and one
   // that moves the verb turns it into a 405, until the SDK follows. Both are
   // compared — the unit test beside this asserts the method too, and the
   // drift job named for this purpose must not be the weaker gate.
-  for (const [operationId, constant, value, caller] of [
-    [CATALOG_OPERATION_ID, "CATALOG_ROUTE_TEMPLATE", catalogTemplate, "comfy.models.list"],
-    [SCHEMA_OPERATION_ID, "SCHEMA_ROUTE_TEMPLATE", schemaTemplate, "comfy.models.schema"],
+  const models = "src/sdk/models.ts";
+  const requests = "src/sdk/modelRequests.ts";
+  for (const [operationId, constant, file, value, caller, method] of [
+    [CATALOG_OPERATION_ID, "CATALOG_ROUTE_TEMPLATE", models, catalogTemplate, "list", "get"],
+    [SCHEMA_OPERATION_ID, "SCHEMA_ROUTE_TEMPLATE", models, schemaTemplate, "schema", "get"],
+    [
+      ESTIMATE_OPERATION_ID,
+      "ESTIMATE_ROUTE_TEMPLATE",
+      requests,
+      estimateTemplate,
+      "estimate",
+      "post",
+    ],
   ]) {
     const declared = operations.find((operation) => operation.operationId === operationId);
     if (declared === undefined) {
       problems.push(
         `spec/router-openapi.yaml no longer declares \`${operationId}\`, which ` +
-          `${constant} (src/sdk/models.ts) still spells as "${value}".`,
+          `${constant} (${file}) still spells as "${value}".`,
       );
     } else if (declared.path !== value) {
       problems.push(
-        `${constant} (src/sdk/models.ts) is "${value}", but spec/router-openapi.yaml ` +
+        `${constant} (${file}) is "${value}", but spec/router-openapi.yaml ` +
           `declares "${declared.path}" for \`${declared.method}.operationId: ${operationId}\`.`,
       );
-    } else if (declared.method !== DISCOVERY_METHOD) {
+    } else if (declared.method !== method) {
       problems.push(
-        `${caller} sends ${DISCOVERY_METHOD.toUpperCase()} ${value}, but spec/router-openapi.yaml ` +
+        `comfy.models.${caller} sends ${method.toUpperCase()} ${value}, but spec/router-openapi.yaml ` +
           `declares \`${operationId}\` as \`${declared.method} ${declared.path}\`.`,
       );
     }

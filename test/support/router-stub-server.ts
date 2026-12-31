@@ -116,6 +116,12 @@ export interface RouterServerState {
    */
   stallBodyContentLength: number;
   /**
+   * How many responses to cut off mid-body: the status line, headers and a few
+   * bytes go out, then the socket is destroyed. Unlike {@link resetTimes}, the
+   * client HAS been answered; only the rest of the body is lost.
+   */
+  dropBodyTimes: number;
+  /**
    * Send the body as N chunks of `chunkBytes` each with NO `Content-Length`,
    * so the response is chunked and its size cannot be known before it is
    * read. Writes respect backpressure, so a client that stops reading part
@@ -176,7 +182,7 @@ export interface RouterServerState {
    * and cancel in turn and a single `body` cannot describe all four.
    *
    * Consulted LAST, after `resetTimes`, `hang`, `delayMs`, `failTimes`,
-   * `stallBody` and `chunkedBody`, so every one of those scenarios still
+   * `dropBodyTimes`, `stallBody` and `chunkedBody`, so every one of those scenarios still
    * composes with it.
    * Returning `null` falls through to the plain `status`/`body` answer.
    */
@@ -248,6 +254,7 @@ function defaultState(): RouterServerState {
     hang: false,
     stallBody: false,
     stallBodyContentLength: 4096,
+    dropBodyTimes: 0,
     chunkedBody: null,
     chunkedChunksSent: 0,
     chunkedBodyCompleted: false,
@@ -475,6 +482,14 @@ export class RouterStubServer {
     if (state.retryAfter !== null) headers["Retry-After"] = state.retryAfter;
     if (state.idempotentReplayed) headers["Idempotent-Replayed"] = "true";
     if (state.creditsUsed !== null) headers["X-Comfy-Credits-Used"] = state.creditsUsed;
+
+    if (state.dropBodyTimes > 0) {
+      state.dropBodyTimes -= 1;
+      res.writeHead(state.status, { ...headers, "Content-Length": "4096" });
+      // Destroyed only after a pause, so the headers reach the client first.
+      res.write('{"detail":', () => setTimeout(() => req.socket.destroy(), 50));
+      return;
+    }
 
     if (state.stallBody) {
       // A Content-Length the body never reaches, so the client keeps reading.

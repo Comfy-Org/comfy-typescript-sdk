@@ -41,6 +41,7 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 
 import {
+  readEstimateRouteTemplate,
   readRouterOperations,
   readRouterRouteContract,
   readSuccessHeaderNames,
@@ -63,6 +64,7 @@ import {
   SCHEMA_ROUTE_TEMPLATE,
 } from "./models.js";
 import {
+  ESTIMATE_ROUTE_TEMPLATE,
   MODEL_REQUEST_CANCEL_ROUTE_TEMPLATE,
   MODEL_REQUEST_ROUTE_TEMPLATE,
   MODEL_REQUEST_STATUS_ROUTE_TEMPLATE,
@@ -308,12 +310,12 @@ const ROUTE_COVERAGE: Record<string, { method: keyof typeof models | null; why: 
       "only because nothing has asked for it yet.",
   },
   estimateRouterModelCost: {
-    method: null,
+    method: "estimate",
     why:
-      "the pre-run price quote (`POST .../estimate`), which no `comfy.models` method reaches " +
-      "yet. It runs nothing and charges nothing, so `run()` does not depend on it, and the " +
-      "contract has it answering `403 not_enabled` while it rolls out. Exposing it is additive " +
-      "and belongs in its own change, with its Python twin.",
+      "the pre-run price quote (`POST .../estimate`), reached by `comfy.models.estimate`. It " +
+      "runs nothing and charges nothing — there is no `Idempotency-Key` to replay under, since " +
+      "the route reserves none — so it resolves to the same `CostEstimate` the queued submit's " +
+      "acceptance already exposes on `handle.estimate`, read through the same parser.",
   },
   submitRouterModelRequest: {
     method: "submit",
@@ -404,6 +406,19 @@ describe("router route coverage (spec/router-openapi.yaml)", () => {
     expect(byId.get("getRouterModelInputSchema")?.method).toBe("get");
   });
 
+  it("spells ESTIMATE_ROUTE_TEMPLATE the path the contract declares for estimateRouterModelCost", async () => {
+    const byId = new Map((await readRouterOperations()).map((o) => [o.operationId, o]));
+    expect(
+      byId.get("estimateRouterModelCost")?.path,
+      "the vendored Router contract moved the estimateRouterModelCost path — update " +
+        "ESTIMATE_ROUTE_TEMPLATE in src/sdk/modelRequests.ts to match it (comfy.models.estimate " +
+        "404s until you do)",
+    ).toBe(ESTIMATE_ROUTE_TEMPLATE);
+    expect(byId.get("estimateRouterModelCost")?.method).toBe("post");
+    // The drift job reads the constant out of source text; hold it to the live one.
+    expect(await readEstimateRouteTemplate()).toBe(ESTIMATE_ROUTE_TEMPLATE);
+  });
+
   it("addresses the schema route with the same two segments the run route takes", async () => {
     // `parseModelId` is shared, so the two templates must fill the same
     // placeholders in the same order or one of the two callers is wrong.
@@ -411,6 +426,9 @@ describe("router route coverage (spec/router-openapi.yaml)", () => {
       templatePlaceholders(RUN_ROUTE_TEMPLATE),
     );
     expect(templatePlaceholders(CATALOG_ROUTE_TEMPLATE)).toEqual([]);
+    expect(templatePlaceholders(ESTIMATE_ROUTE_TEMPLATE)).toEqual(
+      templatePlaceholders(RUN_ROUTE_TEMPLATE),
+    );
   });
 });
 
@@ -681,6 +699,42 @@ describe("refusal subject wire names (spec/router-openapi.yaml)", () => {
     expect(at(properties, "budget", "$ref")).toBe(ref);
     expect(at(properties, "blocking_budgets", "type")).toBe("array");
     expect(at(properties, "blocking_budgets", "items", "$ref")).toBe(ref);
+  });
+
+  it("answers an estimate with a bare RouterCostEstimate, the body costEstimateOf reads", () => {
+    const ok = at(doc, "paths", ESTIMATE_ROUTE_TEMPLATE, "post", "responses", "200");
+    expect(
+      at(ok, "content", "application/json", "schema", "$ref"),
+      "the contract changed what the estimate route's 200 carries: update `estimate` in " +
+        "src/sdk/modelRequests.ts, which parses the whole body as the quote and would reject " +
+        "every answer as invalid_response",
+    ).toBe("#/components/schemas/RouterCostEstimate");
+  });
+
+  it("reads the RouterWarning shape the contract declares, once it declares one", () => {
+    // `CostEstimate.warnings` is read ahead of the vendored contract, which
+    // does not declare it yet. Until a sync brings it there is nothing to
+    // compare, so this passes; from then on a renamed, added or no longer
+    // required field reddens here rather than having `parseWarningEntry` drop
+    // every note without a word.
+    const property = at(
+      doc,
+      "components",
+      "schemas",
+      "RouterCostEstimate",
+      "properties",
+      "warnings",
+    );
+    const schema = at(doc, "components", "schemas", "RouterWarning");
+    if (property === undefined && schema === undefined) return;
+    const hint = "update RouterWarning and parseWarningEntry in src/sdk/modelRequests.ts";
+    expect(at(property, "type"), hint).toBe("array");
+    expect(at(property, "items", "$ref"), hint).toBe("#/components/schemas/RouterWarning");
+    const types = Object.fromEntries(
+      entries(at(schema, "properties")).map(([name, value]) => [name, at(value, "type")]),
+    );
+    expect(types, hint).toEqual({ code: "string", field: "string", message: "string" });
+    expect(at(schema, "required"), hint).toEqual(["code", "field", "message"]);
   });
 
   it("lists REFUSAL_SUBJECTS exactly as the contract's closed vocabulary", () => {

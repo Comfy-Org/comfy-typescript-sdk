@@ -42,6 +42,7 @@ const SUBMIT_PATH = "/v2/models/bfl/flux-2-pro/requests";
 const REQUEST_PATH = `${SUBMIT_PATH}/${REQUEST_ID}`;
 const STATUS_PATH = `${REQUEST_PATH}/status`;
 const CANCEL_PATH = `${REQUEST_PATH}/cancel`;
+const ESTIMATE_PATH = "/v2/models/bfl/flux-2-pro/estimate";
 
 /** The provider payload the result route hands back. */
 const PAYLOAD = { images: [{ url: "https://example.invalid/out.png" }], seed: 7 };
@@ -261,6 +262,470 @@ describe("comfy.models.submit", () => {
   });
 });
 
+describe("comfy.models.estimate", () => {
+  const BASE = {
+    currency: "USD",
+    provider: "bfl",
+    model: MODEL,
+    pricing_as_of: "2026-10-01T12:00:00Z",
+  };
+
+  it("POSTs the native input to the model's estimate route, sending auth and no Idempotency-Key", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = { ...BASE, source: "exact", amount: "0.04", amount_cents: 4 };
+
+      const input = { prompt: "a cat", seed: 7 };
+      const quote = await comfy.models.estimate(MODEL, input);
+
+      expect(server.state.requests).toHaveLength(1);
+      expect(server.state.requests[0].method).toBe("POST");
+      expect(server.state.requests[0].path).toBe(ESTIMATE_PATH);
+      // No Comfy envelope on the way in either: the body is the model's own input.
+      expect(JSON.parse(server.state.requests[0].body)).toEqual(input);
+      // The route reserves no Idempotency-Key — it runs nothing to replay.
+      expect(server.state.requests[0].idempotencyKey).toBeNull();
+      expect(server.state.lastAuthorization).toBe(`Bearer ${CREDENTIAL}`);
+      expect(quote).toMatchObject({ isExact: true, amount: "0.04", amountCents: 4 });
+    });
+  });
+
+  it("sends model_provider as a query parameter when given, and no query at all when omitted", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = { ...BASE, source: "exact", amount: "0.04" };
+
+      await comfy.models.estimate(MODEL, {}, { modelProvider: "fal" });
+      expect(server.state.lastPath).toBe(`${ESTIMATE_PATH}?model_provider=fal`);
+
+      await comfy.models.estimate(MODEL, {});
+      expect(server.state.lastPath).toBe(ESTIMATE_PATH);
+    });
+  });
+
+  it("reads an exact quote", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = {
+        ...BASE,
+        source: "exact",
+        amount: "0.04",
+        amount_cents: 4,
+        credits: 8.44,
+      };
+      const quote = await comfy.models.estimate(MODEL, {});
+      expect(quote).toMatchObject({
+        source: "exact",
+        isExact: true,
+        isEstimated: false,
+        isFree: false,
+        isUnknown: false,
+        amount: "0.04",
+        amountCents: 4,
+        credits: 8.44,
+        warnings: null,
+      });
+      expect(Object.isFrozen(quote)).toBe(true);
+    });
+  });
+
+  it("reads an estimated range with no amount", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = {
+        ...BASE,
+        source: "estimated",
+        min_amount: "0.01",
+        max_amount: "0.05",
+      };
+      const quote = await comfy.models.estimate(MODEL, {});
+      expect(quote).toMatchObject({
+        isEstimated: true,
+        amount: null,
+        minAmount: "0.01",
+        maxAmount: "0.05",
+      });
+    });
+  });
+
+  it("reads a free quote, not unknown", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = { ...BASE, source: "free", amount: "0" };
+      const quote = await comfy.models.estimate(MODEL, {});
+      expect(quote).toMatchObject({ isFree: true, isUnknown: false, amount: "0" });
+    });
+  });
+
+  it("reads an unknown quote with its reason", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = { ...BASE, source: "unknown", reason: "not_quotable" };
+      const quote = await comfy.models.estimate(MODEL, {});
+      expect(quote).toMatchObject({
+        isUnknown: true,
+        amount: null,
+        reason: "not_quotable",
+      });
+    });
+  });
+
+  it("surfaces warnings set on the estimate route's own response", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = {
+        ...BASE,
+        source: "exact",
+        amount: "0.04",
+        warnings: [{ code: "setting_conflict", field: "body.duration", message: "clamped to 30s" }],
+      };
+      const quote = await comfy.models.estimate(MODEL, {});
+      expect(quote.warnings).toEqual([
+        { code: "setting_conflict", field: "body.duration", message: "clamped to 30s" },
+      ]);
+    });
+  });
+
+  it("retries a transport failure, since nothing is dispatched and nothing can be charged twice", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.resetTimes = 1;
+      server.state.body = { ...BASE, source: "exact", amount: "0.04" };
+      const quote = await comfy.models.estimate(MODEL, {}, { retry: { baseDelayMs: 1 } });
+      expect(quote.isExact).toBe(true);
+      expect(server.state.requestCount).toBe(2);
+      // Confirmed by the absence of a key above too, but worth it explicitly:
+      // a retried estimate sends no Idempotency-Key on any attempt.
+      expect(server.state.idempotencyKeys).toEqual([]);
+    });
+  });
+
+  it("rejects with InvalidInput on a 422 model validation failure, the same detail[] shape run's 422 carries", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 422;
+      server.state.errorType = "invalid_input";
+      server.state.body = {
+        detail: [{ loc: ["body", "duration"], msg: "field required", type: "missing" }],
+      };
+      const err = (await comfy.models.estimate(MODEL, {}).catch((e: unknown) => e)) as InstanceType<
+        typeof routerErrors.InvalidInput
+      >;
+      expect(err).toBeInstanceOf(routerErrors.InvalidInput);
+      expect(err.detail).toEqual([
+        { loc: ["body", "duration"], msg: "field required", type: "missing" },
+      ]);
+      // Not retried: a 422 is the server's considered verdict about this body.
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("rejects with NotEnabled on a 403 not_enabled, and does not retry it", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 403;
+      server.state.errorType = "not_enabled";
+      server.state.body = {
+        detail: "estimates are switched off for this deployment",
+        error_type: "not_enabled",
+      };
+      const err = (await comfy.models.estimate(MODEL, {}).catch((e: unknown) => e)) as Error;
+      expect(err).toBeInstanceOf(routerErrors.NotEnabled);
+      expect(err.message).toBe("estimates are switched off for this deployment");
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("rejects with Unauthorized on a 401", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 401;
+      server.state.errorType = "unauthorized";
+      server.state.body = { detail: "missing credential", error_type: "unauthorized" };
+      const err = (await comfy.models.estimate(MODEL, {}).catch((e: unknown) => e)) as Error;
+      expect(err).toBeInstanceOf(routerErrors.Unauthorized);
+    });
+  });
+
+  it("rejects with ModelNotFound on a 404", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 404;
+      server.state.errorType = "model_not_found";
+      server.state.body = { detail: "no such model", error_type: "model_not_found" };
+      const err = (await comfy.models.estimate(MODEL, {}).catch((e: unknown) => e)) as Error;
+      expect(err).toBeInstanceOf(routerErrors.ModelNotFound);
+    });
+  });
+
+  it("rejects with RateLimited on a 429, carrying Retry-After, and does not retry it", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 429;
+      server.state.errorType = "rate_limited";
+      server.state.retryAfter = "3";
+      server.state.body = { detail: "slow down", error_type: "rate_limited" };
+      const err = (await comfy.models.estimate(MODEL, {}).catch((e: unknown) => e)) as InstanceType<
+        typeof routerErrors.RateLimited
+      >;
+      expect(err).toBeInstanceOf(routerErrors.RateLimited);
+      expect(err.retryAfter).toBe(3);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("raises invalid_response rather than a fake zero quote on a malformed 200", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = { not: "a cost estimate" };
+      const err = (await comfy.models.estimate(MODEL, {}).catch((e: unknown) => e)) as ComfyError;
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err).not.toBeInstanceOf(routerErrors.RouterError);
+      expect(err.code).toBe("invalid_response");
+    });
+  });
+
+  it("waits out the Retry-After a capacity 503 names before asking again", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      const times: number[] = [];
+      server.state.respond = () => {
+        times.push(Date.now());
+        if (times.length === 1)
+          return {
+            status: 503,
+            headers: { "Retry-After": "1" },
+            errorType: "service_unavailable",
+            body: { detail: "busy" },
+          };
+        return { status: 200, body: { ...BASE, source: "exact", amount: "0.04" } };
+      };
+      const quote = await comfy.models.estimate(MODEL, {}, { retry: { baseDelayMs: 1 } });
+      expect(quote.isExact).toBe(true);
+      expect(times).toHaveLength(2);
+      expect(times[1] - times[0]).toBeGreaterThanOrEqual(900);
+    });
+  });
+
+  it("raises a capacity 503 at once when its Retry-After does not fit the deadline", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.respond = () => ({
+        status: 503,
+        headers: { "Retry-After": "30" },
+        errorType: "service_unavailable",
+        body: { detail: "busy" },
+      });
+      await expect(
+        comfy.models.estimate(MODEL, {}, { timeoutMs: 5_000, retry: { baseDelayMs: 1 } }),
+      ).rejects.toBeInstanceOf(routerErrors.ServiceUnavailable);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("raises the 503, not a timeout, when waiting it out would leave no usable time", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      // The wait itself fits the deadline; the request after it would not.
+      server.state.respond = () => ({
+        status: 503,
+        headers: { "Retry-After": "1" },
+        errorType: "service_unavailable",
+        body: { detail: "busy" },
+      });
+      const err = (await comfy.models
+        .estimate(MODEL, {}, { timeoutMs: 1_500 })
+        .catch((e: unknown) => e)) as InstanceType<typeof routerErrors.ServiceUnavailable>;
+      expect(err).toBeInstanceOf(routerErrors.ServiceUnavailable);
+      expect(err.retryAfter).toBe(1);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("raises the 503 when the deadline expires while its error body is streaming", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 503;
+      server.state.errorType = "service_unavailable";
+      server.state.retryAfter = "1";
+      server.state.stallBody = true;
+      const err = (await comfy.models
+        .estimate(MODEL, {}, { timeoutMs: 300 })
+        .catch((e: unknown) => e)) as InstanceType<typeof routerErrors.ServiceUnavailable>;
+      expect(err).toBeInstanceOf(routerErrors.ServiceUnavailable);
+      expect(err.retryAfter).toBe(1);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("raises a terminal 403 once when its error body's connection drops", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 403;
+      server.state.errorType = "forbidden";
+      server.state.dropBodyTimes = 5;
+      const err = (await comfy.models
+        .estimate(MODEL, {}, { retry: { baseDelayMs: 1 } })
+        .catch((e: unknown) => e)) as InstanceType<typeof routerErrors.Forbidden>;
+      expect(err).toBeInstanceOf(routerErrors.Forbidden);
+      expect(err.httpStatus).toBe(403);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("raises an unretried 503 with its Retry-After when its error body's connection drops", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 503;
+      server.state.errorType = "service_unavailable";
+      server.state.retryAfter = "2";
+      server.state.dropBodyTimes = 5;
+      const err = (await comfy.models
+        .estimate(MODEL, {}, { retry: false })
+        .catch((e: unknown) => e)) as InstanceType<typeof routerErrors.ServiceUnavailable>;
+      expect(err).toBeInstanceOf(routerErrors.ServiceUnavailable);
+      expect(err.retryAfter).toBe(2);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("still retries a 200 whose body's connection drops", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.dropBodyTimes = 1;
+      server.state.body = { ...BASE, source: "exact", amount: "0.04" };
+      const quote = await comfy.models.estimate(MODEL, {}, { retry: { baseDelayMs: 1 } });
+      expect(quote.isExact).toBe(true);
+      expect(server.state.requestCount).toBe(2);
+    });
+  });
+
+  it("still times out when the deadline expires while a 200's body is streaming", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.stallBody = true;
+      await expect(comfy.models.estimate(MODEL, {}, { timeoutMs: 300 })).rejects.toMatchObject({
+        code: "request_timeout",
+      });
+    });
+  });
+
+  it("keeps the caller's abort reason while an error body is streaming", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 503;
+      server.state.errorType = "service_unavailable";
+      server.state.stallBody = true;
+      const controller = new AbortController();
+      const reason = new Error("caller stopped");
+      setTimeout(() => controller.abort(reason), 100);
+      await expect(
+        comfy.models.estimate(
+          MODEL,
+          {},
+          { timeoutMs: 5_000, retry: false, signal: controller.signal },
+        ),
+      ).rejects.toBe(reason);
+    });
+  });
+
+  it("raises a 5xx, not a timeout, when its backoff would leave no usable time", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 500;
+      server.state.errorType = "internal_error";
+      server.state.body = { detail: "boom" };
+      await expect(
+        comfy.models.estimate(MODEL, {}, { timeoutMs: 900, retry: { baseDelayMs: 1 } }),
+      ).rejects.toBeInstanceOf(routerErrors.InternalError);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("rejects a spent deadline without sending, an earlier abort winning", async () => {
+    const fetchSpy = forbidNetwork();
+    config({ credentials: CREDENTIAL });
+    await expect(comfy.models.estimate(MODEL, {}, { timeoutMs: 0 })).rejects.toMatchObject({
+      code: "request_timeout",
+    });
+    const reason = new Error("caller stopped");
+    await expect(
+      comfy.models.estimate(MODEL, {}, { timeoutMs: 0, signal: AbortSignal.abort(reason) }),
+    ).rejects.toBe(reason);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("names the estimate, not a queue, when a 2xx is not a readable answer", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 202;
+      server.state.body = { ...BASE, source: "exact", amount: "0.04" };
+      const err = (await comfy.models.estimate(MODEL, {}).catch((e: unknown) => e)) as ComfyError;
+      expect(err.code).toBe("invalid_response");
+      expect(err.message).toContain("models.estimate");
+      expect(err.message).not.toContain("queue");
+    });
+  });
+
+  it("rejects with Forbidden, not NotEnabled, on a 403 forbidden", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 403;
+      server.state.errorType = "forbidden";
+      server.state.body = { detail: "no access to this model", error_type: "forbidden" };
+      const err = (await comfy.models.estimate(MODEL, {}).catch((e: unknown) => e)) as Error;
+      expect(err).toBeInstanceOf(routerErrors.Forbidden);
+      expect(err).not.toBeInstanceOf(routerErrors.NotEnabled);
+    });
+  });
+
+  it("enforces a timeoutMs under the queue's one-second request floor", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = { ...BASE, source: "exact", amount: "0.04" };
+      // Longer than the deadline and well inside the floor: a floored request
+      // would wait this out and resolve.
+      server.state.delayMs = 400;
+      const err = (await comfy.models
+        .estimate(MODEL, {}, { timeoutMs: 50 })
+        .catch((e: unknown) => e)) as ComfyError;
+      expect(err).toBeInstanceOf(ComfyError);
+      expect(err.code).toBe("request_timeout");
+      // Nothing is queued, so the message must not send the caller to the queue.
+      expect(err.message).toContain("models.estimate");
+      expect(err.message).not.toContain("queue");
+    });
+  });
+
+  it("rejects with the caller's own abort reason, not a deadline error", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.body = { ...BASE, source: "exact", amount: "0.04" };
+      server.state.delayMs = 400;
+      const controller = new AbortController();
+      const reason = new Error("caller stopped");
+      setTimeout(() => controller.abort(reason), 20);
+      await expect(
+        comfy.models.estimate(MODEL, {}, { timeoutMs: 300, signal: controller.signal }),
+      ).rejects.toBe(reason);
+    });
+  });
+
+  it("refuses a malformed model ID and a non-object input locally", async () => {
+    const fetchSpy = forbidNetwork();
+    config({ credentials: CREDENTIAL });
+    for (const bad of ["flux-pro", "", "a/b/c", "./x", "a/.."]) {
+      await expect(comfy.models.estimate(bad, {}), bad).rejects.toBeInstanceOf(TypeError);
+    }
+    for (const bad of [null, [1], "prompt"]) {
+      await expect(
+        comfy.models.estimate(MODEL, bad as unknown as Record<string, unknown>),
+      ).rejects.toBeInstanceOf(TypeError);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
 describe("RequestHandle.estimate", () => {
   const BASE = {
     currency: "USD",
@@ -307,6 +772,7 @@ describe("RequestHandle.estimate", () => {
       maxAmountCents: null,
       credits: 8.44,
       reason: null,
+      warnings: null,
       raw: wire,
     });
     expect(Object.isFrozen(handle.estimate)).toBe(true);
@@ -563,6 +1029,25 @@ describe("RequestHandle.estimate", () => {
     expect(Object.isFrozen(wire)).toBe(false);
   });
 
+  it("freezes raw.warnings and its records, keeping a malformed entry as sent", () => {
+    const warning = { code: "setting_conflict", field: "body.duration", message: "clamped" };
+    const wire = {
+      ...BASE,
+      source: "exact",
+      amount: "0.04",
+      warnings: [warning, { code: "missing_field" }, "not an object"],
+    };
+    const raw = costEstimateOf(wire)?.raw;
+    expect(raw).toEqual(wire);
+    const entries = raw?.warnings as unknown[];
+    expect(Object.isFrozen(entries)).toBe(true);
+    expect(Object.isFrozen(entries[0])).toBe(true);
+    expect(Object.isFrozen(entries[1])).toBe(true);
+    // The decoded body itself is left alone.
+    expect(Object.isFrozen(wire.warnings)).toBe(false);
+    expect(Object.isFrozen(warning)).toBe(false);
+  });
+
   it("reads a non-finite number as malformed, and never throws on any input", () => {
     // Not reachable over JSON, so asserted on the reader directly.
     for (const credits of [Number.NaN, Number.POSITIVE_INFINITY]) {
@@ -570,6 +1055,56 @@ describe("RequestHandle.estimate", () => {
     }
     for (const value of [undefined, 0, true, Symbol("x"), () => 1, new Date()]) {
       expect(() => costEstimateOf(value)).not.toThrow();
+    }
+  });
+
+  it("reads warnings into camelCase, and null when the field is absent", () => {
+    const withWarnings = costEstimateOf({
+      ...BASE,
+      source: "exact",
+      amount: "0.04",
+      warnings: [{ code: "setting_conflict", field: "body.duration", message: "clamped to 30s" }],
+    });
+    expect(withWarnings?.warnings).toEqual([
+      { code: "setting_conflict", field: "body.duration", message: "clamped to 30s" },
+    ]);
+    expect(Object.isFrozen(withWarnings?.warnings)).toBe(true);
+
+    expect(costEstimateOf({ ...BASE, source: "exact", amount: "0.04" })?.warnings).toBeNull();
+    expect(
+      costEstimateOf({ ...BASE, source: "exact", amount: "0.04", warnings: null })?.warnings,
+    ).toBeNull();
+    expect(
+      costEstimateOf({ ...BASE, source: "exact", amount: "0.04", warnings: [] })?.warnings,
+    ).toEqual([]);
+  });
+
+  it("drops a malformed warning entry rather than failing the whole quote", () => {
+    const estimate = costEstimateOf({
+      ...BASE,
+      source: "exact",
+      amount: "0.04",
+      warnings: [
+        { code: "setting_conflict", field: "body.duration", message: "clamped to 30s" },
+        null,
+        "not an object",
+        { code: "missing_field" },
+        { code: "", field: "body.x", message: "blank code" },
+      ],
+    });
+    expect(estimate?.warnings).toEqual([
+      { code: "setting_conflict", field: "body.duration", message: "clamped to 30s" },
+    ]);
+  });
+
+  it("keeps the quote, with null warnings, when warnings is present but not an array", () => {
+    for (const warnings of ["not an array", { code: "setting_conflict" }, 7]) {
+      const estimate = costEstimateOf({ ...BASE, source: "exact", amount: "0.04", warnings });
+      const label = JSON.stringify(warnings);
+      expect(estimate, label).toMatchObject({ isExact: true, amount: "0.04", warnings: null });
+      expect(estimate?.raw.warnings, label).toEqual(warnings);
+      expect(Object.isFrozen(estimate?.raw.warnings), label).toBe(true);
+      expect(Object.isFrozen(warnings), label).toBe(typeof warnings !== "object");
     }
   });
 

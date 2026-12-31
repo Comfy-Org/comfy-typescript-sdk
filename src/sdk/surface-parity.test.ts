@@ -256,6 +256,16 @@ const INTENTIONAL_ASYMMETRIES: readonly Asymmetry[] = [
     exportedErrorClassesAheadOfPython: ["RealtimeUpgradeFailed"],
   },
   {
+    id: "estimate-lands-first-in-typescript",
+    why:
+      "`comfy.models.estimate` prices a model call before running it (`POST .../estimate`), " +
+      "resolving to the same `CostEstimate` the queued submit's acceptance already exposes on " +
+      "`handle.estimate`. This is a LEAD, not a divergence: the rot guard below fails the " +
+      "moment the Python snapshot grows the same method, which is the signal to delete this " +
+      "entry.",
+    modelsMethodsAheadOfPython: ["estimate"],
+  },
+  {
     id: "collect-switched-off-by-budget",
     why:
       "Python switches the collect loop off with a BOOLEAN (`RetryPolicy.retry_collectable=False`) " +
