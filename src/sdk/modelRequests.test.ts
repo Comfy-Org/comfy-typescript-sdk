@@ -558,6 +558,48 @@ describe("comfy.models.estimate", () => {
     });
   });
 
+  it("raises a terminal 403 once when its error body's connection drops", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 403;
+      server.state.errorType = "forbidden";
+      server.state.dropBodyTimes = 5;
+      const err = (await comfy.models
+        .estimate(MODEL, {}, { retry: { baseDelayMs: 1 } })
+        .catch((e: unknown) => e)) as InstanceType<typeof routerErrors.Forbidden>;
+      expect(err).toBeInstanceOf(routerErrors.Forbidden);
+      expect(err.httpStatus).toBe(403);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("raises an unretried 503 with its Retry-After when its error body's connection drops", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 503;
+      server.state.errorType = "service_unavailable";
+      server.state.retryAfter = "2";
+      server.state.dropBodyTimes = 5;
+      const err = (await comfy.models
+        .estimate(MODEL, {}, { retry: false })
+        .catch((e: unknown) => e)) as InstanceType<typeof routerErrors.ServiceUnavailable>;
+      expect(err).toBeInstanceOf(routerErrors.ServiceUnavailable);
+      expect(err.retryAfter).toBe(2);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("still retries a 200 whose body's connection drops", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.dropBodyTimes = 1;
+      server.state.body = { ...BASE, source: "exact", amount: "0.04" };
+      const quote = await comfy.models.estimate(MODEL, {}, { retry: { baseDelayMs: 1 } });
+      expect(quote.isExact).toBe(true);
+      expect(server.state.requestCount).toBe(2);
+    });
+  });
+
   it("still times out when the deadline expires while a 200's body is streaming", async () => {
     await withRouterStub(async (server) => {
       useStub(server);
