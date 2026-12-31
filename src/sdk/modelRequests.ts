@@ -1336,6 +1336,11 @@ async function readEnvelope(response: Response, call: QueueCall): Promise<string
     // `RangeError` reason rejects the read with that reason, and classifying
     // it below would re-dress it as a failed allocation.
     if (call.signal?.aborted) throw exc;
+    // An exact deadline that expires while an error body is still streaming
+    // does not undo the answer: the status line and headers already name the
+    // failure and its `Retry-After`. Decoded as empty, as below, rather than
+    // traded for a timeout.
+    if (call.exactDeadline === true && !response.ok && isTimeout(exc, call.signal)) return "";
     const unholdable = exc instanceof RangeError;
     if (!unholdable && !isTooLarge(exc)) throw exc;
     // An error envelope is truncated, not refused, so the only breach one

@@ -431,6 +431,7 @@ describe("comfy.models.estimate", () => {
       };
       const err = (await comfy.models.estimate(MODEL, {}).catch((e: unknown) => e)) as Error;
       expect(err).toBeInstanceOf(routerErrors.NotEnabled);
+      expect(err.message).toBe("estimates are switched off for this deployment");
       expect(server.state.requestCount).toBe(1);
     });
   });
@@ -538,6 +539,51 @@ describe("comfy.models.estimate", () => {
       expect(err).toBeInstanceOf(routerErrors.ServiceUnavailable);
       expect(err.retryAfter).toBe(1);
       expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("raises the 503 when the deadline expires while its error body is streaming", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 503;
+      server.state.errorType = "service_unavailable";
+      server.state.retryAfter = "1";
+      server.state.stallBody = true;
+      const err = (await comfy.models
+        .estimate(MODEL, {}, { timeoutMs: 300 })
+        .catch((e: unknown) => e)) as InstanceType<typeof routerErrors.ServiceUnavailable>;
+      expect(err).toBeInstanceOf(routerErrors.ServiceUnavailable);
+      expect(err.retryAfter).toBe(1);
+      expect(server.state.requestCount).toBe(1);
+    });
+  });
+
+  it("still times out when the deadline expires while a 200's body is streaming", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.stallBody = true;
+      await expect(comfy.models.estimate(MODEL, {}, { timeoutMs: 300 })).rejects.toMatchObject({
+        code: "request_timeout",
+      });
+    });
+  });
+
+  it("keeps the caller's abort reason while an error body is streaming", async () => {
+    await withRouterStub(async (server) => {
+      useStub(server);
+      server.state.status = 503;
+      server.state.errorType = "service_unavailable";
+      server.state.stallBody = true;
+      const controller = new AbortController();
+      const reason = new Error("caller stopped");
+      setTimeout(() => controller.abort(reason), 100);
+      await expect(
+        comfy.models.estimate(
+          MODEL,
+          {},
+          { timeoutMs: 5_000, retry: false, signal: controller.signal },
+        ),
+      ).rejects.toBe(reason);
     });
   });
 

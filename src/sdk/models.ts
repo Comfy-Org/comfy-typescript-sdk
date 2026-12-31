@@ -904,12 +904,12 @@ export interface Models {
    * `input` is validated against the model's own input schema first, exactly
    * as a default `run` call validates it, so a body the model would reject is
    * the same `422` here as on `run` — and it is `routerErrors.InvalidInput`
-   * here too, since this method raises the SAME typed `routerErrors.*`
-   * hierarchy {@link Models.submit} does rather than `run`'s `ComfyError`
-   * mapping: the route runs nothing and reserves no `Idempotency-Key`, so
-   * there is nothing for a `ComfyError`'s replay machinery to key on, and a
-   * caller who already branches on `routerErrors.NotEnabled` for the queue
-   * gets the same class here.
+   * here too, since this method raises Router's failures as the SAME typed
+   * `routerErrors.*` hierarchy {@link Models.submit} does rather than `run`'s
+   * `ComfyError` mapping: the route runs nothing and reserves no
+   * `Idempotency-Key`, so there is nothing for a `ComfyError`'s replay
+   * machinery to key on, and a caller who already branches on
+   * `routerErrors.NotEnabled` for the queue gets the same class here.
    *
    * **It is a LIST-PRICE ESTIMATE, never the final charge, and never a price
    * lock.** It is priced at the rates in force when Router answers
@@ -924,9 +924,14 @@ export interface Models {
    *
    * A `403` here is not one condition. `routerErrors.NotEnabled` means either
    * that estimates are switched off for this deployment or that Router cannot
-   * run this model yet; read `detail` to tell those two apart. A credential
-   * without access to the model is `routerErrors.Forbidden` instead, so handle
-   * both classes. None is retried.
+   * run this model yet; read the error's `message` to tell those two apart. A
+   * credential without access to the model is `routerErrors.Forbidden` instead,
+   * so handle both classes. None is retried.
+   *
+   * Two failures are this SDK's own and are a `ComfyError`, not a
+   * `RouterError`: `code: "request_timeout"` when `timeoutMs` runs out before
+   * Router answers, and `code: "invalid_response"` for a 2xx that is not a
+   * readable quote.
    *
    * Safe to retry on a transport failure or a 5xx: since nothing is
    * dispatched, a retried estimate cannot price — or bill — the same call
